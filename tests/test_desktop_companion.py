@@ -333,6 +333,16 @@ class TestBridgeClientAndHelpers(unittest.TestCase):
                 for pmode in ("resume", "save", "recall"):
                     app._set_ctx_picker(pmode)
                 app._set_ctx_picker(None)
+                app.active_drawer = "settings"
+                app._update_info = {
+                    "hasUpdate": True,
+                    "latestVersion": "0.1.1",
+                    "downloadUrl": "https://github.com/SDAS123F/Gemini-Bridge-Desktop/releases/download/v0.1.1/demo.zip",
+                    "releaseUrl": "https://github.com/SDAS123F/Gemini-Bridge-Desktop/releases/tag/v0.1.1",
+                }
+                app._update_bar_visuals()
+                self.assertTrue(bool(app._bar_widgets["update_btn"].winfo_manager()))
+                app._render_popup(force=True)
                 app.active_drawer = None
                 app.approvals = [{
                     "id": "apr-1",
@@ -411,6 +421,76 @@ class TestBridgeClientAndHelpers(unittest.TestCase):
             self.assertIn("已完成核心界面开发", ck_prompt)
             self.assertTrue(delete_checkpoint_record(cdir, "CKPT-demo"))
             self.assertEqual(list_checkpoints(cdir), [])
+
+
+class TestSelfUpdaterAndDoneChime(unittest.TestCase):
+    def test_version_comparison_and_url_whitelist(self):
+        from bridge_desktop.self_updater import _validate_download_url, compare_versions
+
+        self.assertGreater(compare_versions("0.1.1", "0.1.0"), 0)
+        self.assertGreater(compare_versions("0.1.0-plus.1", "0.1.0"), 0)
+        self.assertLess(compare_versions("0.1.0-rc1", "0.1.0"), 0)
+        self.assertEqual(compare_versions("v0.1.0", "0.1.0"), 0)
+
+        _validate_download_url("https://github.com/SDAS123F/Gemini-Bridge-Desktop/releases/download/v0.1.1/pkg.zip")
+        with self.assertRaises(ValueError):
+            _validate_download_url("https://github.com/evil/repo/releases/download/v1.0/pkg.zip")
+        with self.assertRaises(ValueError):
+            _validate_download_url("https://github.com/SDAS123F/Gemini-Bridge-Desktop/releases/download/../evil.zip")
+
+    def test_check_update_cache_and_apply_with_rollback_safety(self):
+        import zipfile
+        from bridge_desktop.self_updater import apply_desktop_update, check_desktop_update
+
+        calls = {"n": 0}
+
+        def fake_fetcher():
+            calls["n"] += 1
+            return {
+                "tag_name": "v0.1.2",
+                "name": "Gemini Bridge Desktop v0.1.2",
+                "html_url": "https://github.com/SDAS123F/Gemini-Bridge-Desktop/releases/tag/v0.1.2",
+                "body": "新增实时更新提醒按钮",
+                "assets": [
+                    {
+                        "name": "Gemini-Bridge-Desktop-v0.1.2.zip",
+                        "browser_download_url": "https://github.com/SDAS123F/Gemini-Bridge-Desktop/releases/download/v0.1.2/Gemini-Bridge-Desktop-v0.1.2.zip",
+                    }
+                ],
+            }
+
+        with tempfile.TemporaryDirectory() as td:
+            cfg_dir = Path(td) / "cfg"
+            r1 = check_desktop_update(cfg_dir, force=False, current_version="0.1.0", fetcher=fake_fetcher)
+            self.assertTrue(r1["hasUpdate"])
+            self.assertEqual(r1["latestVersion"], "0.1.2")
+            self.assertFalse(r1["cached"])
+            # 第二次命中缓存不重发网络请求
+            r2 = check_desktop_update(cfg_dir, force=False, current_version="0.1.0", fetcher=fake_fetcher)
+            self.assertTrue(r2["cached"])
+            self.assertEqual(calls["n"], 1)
+
+            # 模拟原地安全更新（验证不触碰用户无关文件）
+            inst = Path(td) / "install"
+            (inst / "bridge_desktop").mkdir(parents=True)
+            (inst / "bridge_desktop" / "__init__.py").write_text('__version__ = "0.1.0"\n', encoding="utf-8")
+            (inst / "user_keep.txt").write_text("keep-me", encoding="utf-8")
+
+            def fake_downloader(_url: str, dst: Path) -> None:
+                with zipfile.ZipFile(dst, "w") as zf:
+                    zf.writestr("Gemini-Bridge-Desktop-v0.1.2/bridge_desktop/__init__.py", '__version__ = "0.1.2"\n')
+                    zf.writestr("Gemini-Bridge-Desktop-v0.1.2/README.md", "# updated\n")
+
+            upd = apply_desktop_update(inst, r1["downloadUrl"], downloader=fake_downloader)
+            self.assertTrue(upd["updated"])
+            self.assertEqual(upd["version"], "0.1.2")
+            self.assertIn("0.1.2", (inst / "bridge_desktop" / "__init__.py").read_text(encoding="utf-8"))
+            self.assertEqual((inst / "user_keep.txt").read_text(encoding="utf-8"), "keep-me")
+
+    def test_done_chime_wav_valid(self):
+        wav = build_chime_wav("done", 75)
+        self.assertTrue(wav.startswith(b"RIFF"))
+        self.assertGreater(len(wav), 1000)
 
 
 if __name__ == "__main__":

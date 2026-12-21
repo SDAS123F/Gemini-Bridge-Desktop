@@ -27,8 +27,13 @@ def build_chime_wav(level: str = "normal", volume: int = 80) -> bytes:
     vol = normalize_volume(volume)
     sample_rate = 22050
     gain = (vol / 100.0) * 0.28
-    # high 风险审批用三音清脆提醒，普通审批用柔和双音
-    notes = [(660.0, 0.09), (880.0, 0.09), (1174.66, 0.14)] if level == "high" else [(587.33, 0.10), (880.0, 0.14)]
+    # high 风险审批用三音清脆提醒，done 任务完成用轻盈上升双和弦，normal 审批用柔和双音
+    if level == "high":
+        notes = [(660.0, 0.09), (880.0, 0.09), (1174.66, 0.14)]
+    elif level == "done":
+        notes = [(523.25, 0.08), (659.25, 0.08), (783.99, 0.15)]
+    else:
+        notes = [(587.33, 0.10), (880.0, 0.14)]
 
     frames = bytearray()
     for freq, dur in notes:

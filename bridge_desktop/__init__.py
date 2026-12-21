@@ -2,3 +2,4 @@
 
 __version__ = "0.1.0"
 __app_name__ = "Gemini Bridge Desktop"
+__desktop_repo__ = "SDAS123F/Gemini-Bridge-Desktop"

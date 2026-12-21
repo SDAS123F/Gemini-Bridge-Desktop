@@ -14,6 +14,8 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "alwaysOnTop": True,
     "theme": "auto",  # "auto" | "light" | "dark"
     "soundEnabled": True,
+    "taskDoneSound": True,
+    "autoCheckUpdates": True,
     "soundVolume": 80,
     "hotkeyEnabled": True,
     "hotkeyLabel": "Alt+Shift+G",
@@ -78,6 +80,8 @@ def sanitize_config(raw: Any) -> dict[str, Any]:
         "autoHideWhenUnfocused",
         "alwaysOnTop",
         "soundEnabled",
+        "taskDoneSound",
+        "autoCheckUpdates",
         "hotkeyEnabled",
         "pasteDirectlyIntoGemini",
         "autoApproveAll",

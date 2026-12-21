@@ -18,7 +18,7 @@
 - **Official Shortcut Integration**: One-click **`⚡ 贴 @`** or global hotkey **`Alt + Shift + G`** uses official Gemini Desktop shortcuts (`Shift+Esc` to focus prompt box, `Ctrl+Shift+O` for new chat) + `Ctrl+V` to paste cleanly without ever auto-pressing Enter.
 - **Context Meter & Interactive Memory Pickers**: Real-time MCP context meter (`128K / 256K / 1M` limits), one-click `/compact` checkpoint saving, and interactive pickers to choose which project/memory to save into, recall from, or resume in a new chat.
 - **Visual Memory Drawer & Dual-Pane Memory Studio**: Search memories, checkpoints, and project packs right from the island, or open the standalone dual-pane Memory Studio (`MemoryStudioWindow`) for editing, deleting, and multi-select batch injection. Fully shares `~/.gemini/bridge_memory` with the web edition.
-- **Always-On-Top Approval Cards & Optional Local Auto-Approve**: Pops up native approval cards with adjustable Windows audio chimes (`0–100%`) even when Gemini is in the background; includes an optional **Local Full Auto-Approve** switch (100% local MCP approval, never clicks Google's own UI dialogs) with one-click fallback to prompt-every-time mode.
+- **Always-On-Top Approval Cards, Task-Done Chime & Self-Updater**: Pops up native approval cards with adjustable Windows audio chimes (`0–100%`) and plays a gentle chime when background tool tasks finish; includes an optional **Local Full Auto-Approve** switch (100% local MCP approval, never clicks Google's own UI dialogs) plus automatic update checks pinned to `SDAS123F/Gemini-Bridge-Desktop` with a live top-bar `⬆ 新版` alert pill and one-click in-place update with rollback.
 
 ### Quick Start & Tests (Windows)
 - **Requirements**: Windows 10 / 11, official Google Gemini Desktop App (`Gemini.exe`), Python 3.11 or 3.12, and a running local **Gemini Bridge** MCP backend (over Tailscale Funnel or `cloudflared`).
@@ -52,7 +52,8 @@
 - **零侵入快捷键联动**：点击顶栏 **`⚡ 贴 @`** 或按全局快捷键 **`Alt + Shift + G`**，调用官方原生快捷键（`Shift+Esc` 聚焦输入框、`Ctrl+Shift+O` 新开对话）+ `Ctrl+V` 自动贴入 `@Gemini Bridge `，只粘贴绝不自动按回车。
 - **上下文水位与三大交互式记忆选择器**：顶栏实时显示本轮上下文估算占用（支持 `128K / 256K / 1M` 三档警戒线与一键归零），展开后支持一键 `/compact` 存档，以及按项目/条目自由选择「存入目标记忆库」「拉取项目记忆」「新对话续接快照或项目包」。
 - **可视化记忆库与独立双栏管理台**：顶栏点「记忆 N」展开快速搜索与三视图分栏（记忆 / 快照 / 项目包），点击「管理台」打开独立双栏大窗，支持全文编辑、新建删除、多选勾选合并注入与一键新开对话注入。
-- **不漏审的本机审批卡与全自动开关**：有高权限本机操作待确认时，自动置顶弹出审批卡并播放 Windows 原生提示音（`0–100%` 音量可调）；支持按需开启「⚡ 完全自动审批模式」（纯本机 MCP 放行，不触碰谷歌官方弹窗），并支持 1 秒切回「恢复询问」。
+- **不漏审的本机审批卡、任务完成提醒与全自动开关**：有高权限本机操作待确认时，自动置顶弹出审批卡并播放 Windows 原生提示音（`0–100%` 音量可调），后台长任务跑完回到空闲时也会响起柔和完成提醒音；支持按需开启「⚡ 完全自动审批模式」（纯本机 MCP 放行，不触碰谷歌官方弹窗），并支持 1 秒切回「恢复询问」。
+- **实时更新提醒与一键原地升级**：启动与后台定时静默检查 `SDAS123F/Gemini-Bridge-Desktop` 最新发布（仅绑定本仓库白名单），有新版本时顶栏实时亮起 **`⬆ 新版`** 提醒胶囊，点击可一键下载并安全原地覆盖更新（失败自动回滚，绝不碰用户配置与记忆库）后自动重启灵动岛。
 - **完整控制面**：支持查看近期工具调用记录、实时中止运行中任务、一键刷新 Tailscale 隧道、自定义记忆库存放目录与开关自动防失忆引擎。
 
 ---
@@ -208,7 +209,7 @@ python -m bridge_desktop --state-dir D:\GeminiBridge  # 指定自定义后端状
    - **零篡改、零注入**：绝不修改 `Gemini.exe` 安装目录里的任何文件，不解包 `app.asar`，不使用 DLL 注入、`WriteProcessMemory` 或 `--remote-debugging-port`。
    - **只读进程名识别**：程序调用 `OpenProcess` 仅申请最低只读权限 `PROCESS_QUERY_LIMITED_INFORMATION`，只用来识别前台窗口是否为 `Gemini.exe` 以决定灵动岛贴靠位置。
    - **只粘贴、不自动发送**：所有快捷注入只使用剪贴板和官方内置快捷键（`Shift+Esc` / `Ctrl+Shift+O` / `Ctrl+V`），代码里**绝不发送回车键**，完全由你确认后手动发送。
-   - **纯本地离线**：桌面灵动岛自身不发起任何外网请求，不上传任何聊天内容、剪贴板或记忆数据。
+   - **纯本地优先、极简联网**：桌面灵动岛不上传任何聊天内容、剪贴板或记忆数据；除在用户开启「自动检查更新」时仅向 GitHub Releases 查询 `SDAS123F/Gemini-Bridge-Desktop` 的最新版本号（可在设置里随时关闭）外，不发起其他外网请求。
 2. **开启「⚡ 完全自动审批模式」的本机风险提示**：
    - 「完全自动审批」只发生在你本机的 Gemini Bridge 审批队列中，不会触碰谷歌官方弹窗，对账号无影响。
    - 但开启后 AI 读写文件或执行终端命令将不再弹窗询问。建议**仅在自己熟悉、有 Git 版本控制或备份的工作区开启**；处理外部陌生文档或大范围删文件前，点击顶栏 `⚡全自动` 即可 1 秒切回「恢复询问」。

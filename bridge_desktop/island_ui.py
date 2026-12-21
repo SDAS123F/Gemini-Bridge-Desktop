@@ -7,10 +7,11 @@ import threading
 import time
 import tkinter as tk
 from typing import Any
+import webbrowser
 
 from . import __version__
 from .bridge_client import BridgeClient, BridgeClientError
-from .config import bridge_state_dir, load_config, save_config
+from .config import bridge_state_dir, desktop_config_dir, load_config, save_config
 from .memory_store import (
     CheckpointRecord,
     MemoryRecord,
@@ -27,6 +28,13 @@ from .prompts import (
     build_memory_save_prompt,
     build_resume_prompt,
     mention_prefix,
+)
+from .self_updater import (
+    RELEASES_PAGE_URL,
+    apply_desktop_update,
+    check_desktop_update,
+    get_install_root,
+    relaunch_desktop_island,
 )
 from .sound import play_chime_async
 from .win32_dock import (
@@ -254,6 +262,12 @@ class DesktopIslandApp:
         self._closing: bool = False
         self._seen_approval_ids: set[str] = set()
         self._auto_approved_count: int = 0
+        self._active_call_ids: set[str] = set()
+        self._active_call_since: float = 0.0
+        self._update_info: dict[str, Any] = {}
+        self._update_checking: bool = False
+        self._update_applying: bool = False
+        self._update_notified_ver: str = ""
         self._ctx_baseline_seq: int = 0
         self._toast_text: str = ""
         self._toast_tone: str = "ok"
@@ -476,6 +490,17 @@ class DesktopIslandApp:
         perm_btn = self._make_btn(right, "权限", lambda: self.toggle_drawer("permissions"), padx=7, pady=3)
         perm_btn.pack(side="left", padx=(0, 4))
 
+        update_btn = self._make_btn(
+            right,
+            "⬆ 新版",
+            lambda: self.toggle_drawer("settings", force_open=True),
+            tone="warn",
+            padx=7,
+            pady=3,
+            bold=True,
+        )
+        # 仅在检测到新版本时显示，平时隐藏不占宽度
+
         set_btn = self._make_btn(right, "⚙", lambda: self.toggle_drawer("settings"), padx=6, pady=3)
         set_btn.pack(side="left", padx=(0, 4))
 
@@ -495,6 +520,7 @@ class DesktopIslandApp:
             "mem_btn": mem_btn,
             "rec_btn": rec_btn,
             "perm_btn": perm_btn,
+            "update_btn": update_btn,
             "set_btn": set_btn,
             "dock_btn": dock_btn,
         }
@@ -784,6 +810,25 @@ class DesktopIslandApp:
         if len(self._seen_approval_ids) > 128:
             self._seen_approval_ids = active_id_set
 
+        # 后台长任务完成提醒：activeCalls 从运行中变为空闲（持续 >= 2s 且当前无待审批）
+        cur_calls = (dash or {}).get("activeCalls") or []
+        cur_call_ids = {str(c.get("id") or c.get("action") or "") for c in cur_calls if isinstance(c, dict)}
+        now_ts = time.time()
+        if cur_call_ids:
+            if not self._active_call_ids:
+                self._active_call_since = now_ts
+            self._active_call_ids = cur_call_ids
+        elif self._active_call_ids:
+            elapsed = now_ts - self._active_call_since
+            self._active_call_ids = set()
+            self._active_call_since = 0.0
+            if elapsed >= 2.0 and not pending and self.cfg.get("taskDoneSound", True):
+                play_chime_async("done", int(self.cfg.get("soundVolume", 80)))
+                if self._visible and self.active_drawer is None and not self._toast_text:
+                    self._toast_text = "✅ 本机工具任务已完成"
+                    self._toast_tone = "ok"
+                    self._toast_until = now_ts + 2.4
+
         self._update_bar_visuals()
         self._render_popup(force=False)
 
@@ -832,6 +877,19 @@ class DesktopIslandApp:
 
         auto_mode = bool(self.cfg.get("autoApproveAll", False))
         w["perm_btn"].configure(text="⚡全自动" if auto_mode else "权限")
+
+        # 检测到新版本时，在顶栏 ⚙ 左侧实时亮起提醒胶囊；无新版时隐藏不占宽
+        upd_btn = w.get("update_btn")
+        if upd_btn is not None:
+            has_upd = bool(self._update_info.get("hasUpdate"))
+            latest_v = str(self._update_info.get("latestVersion") or "").strip()
+            if has_upd:
+                upd_btn.configure(text=f"⬆ v{latest_v}" if latest_v else "⬆ 新版", bg=p["warn_soft"], fg=p["warn"])
+                upd_btn._gb_base_bg = p["warn_soft"]  # type: ignore[attr-defined]
+                if not upd_btn.winfo_manager():
+                    upd_btn.pack(side="left", padx=(0, 4), before=w["set_btn"])
+            elif upd_btn.winfo_manager():
+                upd_btn.pack_forget()
 
         # 高亮当前打开的抽屉按钮（上下文水位随负载变色；全自动模式未展开时以绿色胶囊提示）
         for key, tab_id in (
@@ -888,6 +946,9 @@ class DesktopIslandApp:
             if self.active_drawer == "memory":
                 mi = (self.dashboard or {}).get("memoryInfo") or {}
                 return f"drawer:mem:{mi.get('enabled')}:{mi.get('memoryCount')}:{mi.get('customMemoryDir')}:{int(toast_active)}:{self._toast_text}"
+            if self.active_drawer == "settings":
+                upd_sig = f"{int(self._update_checking)}:{int(self._update_applying)}:{self._update_info.get('latestVersion')}:{int(bool(self._update_info.get('hasUpdate')))}:{self._update_info.get('error')}"
+                return f"drawer:settings:{upd_sig}:{int(toast_active)}:{self._toast_text}"
             return f"drawer:{self.active_drawer}:{int(toast_active)}:{self._toast_text}"
         if toast_active:
             return f"toast:{self._toast_tone}:{self._toast_text}"
@@ -2261,6 +2322,8 @@ class DesktopIslandApp:
             ("Gemini 切走时自动隐藏灵动岛", "autoHideWhenUnfocused"),
             ("点「⚡ 贴 @」直接聚焦并粘贴进 Gemini.exe", "pasteDirectlyIntoGemini"),
             ("待审批时播放本机提示音", "soundEnabled"),
+            ("后台任务完成时播放提示音提醒", "taskDoneSound"),
+            ("启动与后台自动检查桌面端更新", "autoCheckUpdates"),
         ]
         for label, key in toggles:
             tr = tk.Frame(r3, bg=p["surface_alt"])
@@ -2283,9 +2346,17 @@ class DesktopIslandApp:
         tk.Label(vol_row, text=f"提示音量 ({self.cfg.get('soundVolume', 80)}%)", bg=p["surface_alt"], fg=p["muted"], font=("Microsoft YaHei UI", 8)).pack(side="left")
         self._make_btn(
             vol_row,
-            "试听",
+            "试听完成",
+            lambda: play_chime_async("done", int(self.cfg.get("soundVolume", 80))),
+            padx=7,
+            pady=1,
+            font_size=8,
+        ).pack(side="right", padx=(4, 0))
+        self._make_btn(
+            vol_row,
+            "试听审批",
             lambda: play_chime_async("normal", int(self.cfg.get("soundVolume", 80))),
-            padx=8,
+            padx=7,
             pady=1,
             font_size=8,
         ).pack(side="right", padx=(6, 0))
@@ -2295,7 +2366,7 @@ class DesktopIslandApp:
             to=100,
             orient="horizontal",
             showvalue=False,
-            length=120,
+            length=104,
             bg=p["surface_alt"],
             fg=p["ink"],
             troughcolor=p["border"],
@@ -2305,6 +2376,63 @@ class DesktopIslandApp:
         )
         scale.set(int(self.cfg.get("soundVolume", 80)))
         scale.pack(side="right")
+
+        # 4. 实时版本检查与一键更新卡片（仅绑定 SDAS123F/Gemini-Bridge-Desktop）
+        has_upd = bool(self._update_info.get("hasUpdate"))
+        upd_bg = p["warn_soft"] if has_upd else p["surface_alt"]
+        r4 = tk.Frame(parent, bg=upd_bg, padx=8, pady=7)
+        r4.pack(fill="x", pady=(0, 6))
+        u_top = tk.Frame(r4, bg=upd_bg)
+        u_top.pack(fill="x")
+        if self._update_applying:
+            u_txt = "正在下载并原地更新桌面灵动岛…"
+            u_fg = p["accent"]
+        elif self._update_checking:
+            u_txt = "正在检查 GitHub 最新版本…"
+            u_fg = p["muted"]
+        elif has_upd:
+            u_txt = f"⬆ 发现新版 v{self._update_info.get('latestVersion')}（当前 v{__version__}）"
+            u_fg = p["warn"]
+        elif self._update_info.get("error"):
+            u_txt = f"检查更新失败：{str(self._update_info.get('error'))[:26]}"
+            u_fg = p["danger"]
+        elif self._update_info.get("latestVersion"):
+            u_txt = f"已是最新版本 v{__version__}"
+            u_fg = p["ok"]
+        else:
+            u_txt = f"当前版本 v{__version__}（桌面端独立更新）"
+            u_fg = p["ink"]
+        tk.Label(u_top, text=u_txt, bg=upd_bg, fg=u_fg, font=("Microsoft YaHei UI", 8, "bold")).pack(side="left")
+
+        u_btns = tk.Frame(r4, bg=upd_bg)
+        u_btns.pack(fill="x", pady=(5, 0))
+        self._make_btn(
+            u_btns,
+            "检查中…" if self._update_checking else "检查更新",
+            lambda: self._check_update_async(force=True, notify_up_to_date=True),
+            padx=8,
+            pady=2,
+            font_size=8,
+        ).pack(side="left", padx=(0, 5))
+        if has_upd and self._update_info.get("downloadUrl") and not self._update_applying:
+            self._make_btn(
+                u_btns,
+                "⚡ 一键更新并重启",
+                self._apply_update_async,
+                tone="primary",
+                padx=9,
+                pady=2,
+                font_size=8,
+                bold=True,
+            ).pack(side="left", padx=(0, 5))
+        self._make_btn(
+            u_btns,
+            "Releases",
+            lambda: webbrowser.open(str(self._update_info.get("releaseUrl") or RELEASES_PAGE_URL)),
+            padx=8,
+            pady=2,
+            font_size=8,
+        ).pack(side="right")
 
         foot = tk.Frame(parent, bg=p["surface"])
         foot.pack(fill="x", pady=(4, 0))
@@ -2316,6 +2444,81 @@ class DesktopIslandApp:
             font=("Microsoft YaHei UI", 8),
         ).pack(side="left")
         self._make_btn(foot, "退出", self.shutdown, tone="danger", padx=8, pady=2, font_size=8).pack(side="right")
+
+    def _check_update_async(self, *, force: bool = False, notify_up_to_date: bool = False) -> None:
+        if self._update_checking or self._update_applying or self._closing:
+            return
+        self._update_checking = True
+        if self.active_drawer == "settings":
+            self._render_popup(force=True)
+        cfg_root = self.config_dir or desktop_config_dir()
+
+        def _worker() -> None:
+            info = check_desktop_update(cfg_root, force=force)
+
+            def _done() -> None:
+                self._update_checking = False
+                self._update_info = info
+                self._update_bar_visuals()
+                if info.get("hasUpdate"):
+                    latest = str(info.get("latestVersion") or "")
+                    if force or latest != self._update_notified_ver:
+                        self._update_notified_ver = latest
+                        self.show_toast(f"⬆ 发现桌面端新版 v{latest}，点顶栏胶囊即可更新", "warn", 4.2)
+                elif info.get("error"):
+                    if notify_up_to_date:
+                        self.show_toast(f"检查更新失败：{info['error']}", "danger", 3.4)
+                elif notify_up_to_date:
+                    self.show_toast(f"当前已是最新版 v{__version__}", "ok", 2.4)
+                if self.active_drawer == "settings":
+                    self._render_popup(force=True)
+
+            self._schedule(_done)
+
+        threading.Thread(target=_worker, name="bridge-desktop-update-check", daemon=True).start()
+
+    def _apply_update_async(self) -> None:
+        dl_url = str(self._update_info.get("downloadUrl") or "").strip()
+        if not dl_url or self._update_applying:
+            return
+        self._update_applying = True
+        self.show_toast("正在下载并更新桌面灵动岛，请稍候…", "ok", 8.0)
+        if self.active_drawer == "settings":
+            self._render_popup(force=True)
+        install_root = get_install_root()
+
+        def _worker() -> None:
+            try:
+                res = apply_desktop_update(install_root, dl_url)
+                new_ver = str(res.get("version") or self._update_info.get("latestVersion") or "")
+
+                def _restart() -> None:
+                    self._update_applying = False
+                    self.show_toast(f"✅ 已更新至 v{new_ver}，正在重启灵动岛…", "ok", 2.0)
+                    if relaunch_desktop_island(install_root):
+                        self.root.after(450, self.shutdown)
+
+                self._schedule(_restart)
+            except Exception as exc:
+                err_msg = str(exc)
+
+                def _fail() -> None:
+                    self._update_applying = False
+                    self.show_toast(f"更新失败：{err_msg}", "danger", 4.5)
+                    if self.active_drawer == "settings":
+                        self._render_popup(force=True)
+
+                self._schedule(_fail)
+
+        threading.Thread(target=_worker, name="bridge-desktop-update-apply", daemon=True).start()
+
+    def _schedule_update_check_loop(self) -> None:
+        if self._closing:
+            return
+        if self.cfg.get("autoCheckUpdates", True):
+            self._check_update_async(force=False, notify_up_to_date=False)
+        # 每 6 小时后台静默复查一次
+        self.root.after(6 * 3600 * 1000, self._schedule_update_check_loop)
 
     def _set_dock_mode_from_settings(self, mode: str) -> None:
         self.cfg["dockPosition"] = mode
@@ -2489,6 +2692,7 @@ class DesktopIslandApp:
         self.show_toast("桌面灵动岛已就绪（点「贴底」可切换贴顶/悬浮）", "ok", 3.2)
         self.root.after(180, self._schedule_loops)
         self.root.after(1200, self._schedule_poll_loop)
+        self.root.after(4500, self._schedule_update_check_loop)
         try:
             self.root.mainloop()
         finally:
