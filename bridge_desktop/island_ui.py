@@ -11,6 +11,13 @@ import webbrowser
 
 from . import __version__
 from .bridge_client import BridgeClient, BridgeClientError
+from .browser_helper import (
+    browser_profile_dir,
+    clear_isolated_browser_state,
+    get_isolated_browser_info,
+    import_cookies_to_isolated_browser,
+    open_isolated_browser,
+)
 from .config import bridge_state_dir, desktop_config_dir, load_config, save_config
 from .memory_store import (
     CheckpointRecord,
@@ -2377,7 +2384,59 @@ class DesktopIslandApp:
         scale.set(int(self.cfg.get("soundVolume", 80)))
         scale.pack(side="right")
 
-        # 4. 实时版本检查与一键更新卡片（仅绑定 SDAS123F/Gemini-Bridge-Desktop）
+        # 4. 独立内置浏览器（网页操作提前登录 / 清理登录态）
+        b_info = get_isolated_browser_info(self.client.state_dir)
+        r_br = tk.Frame(parent, bg=p["surface_alt"], padx=8, pady=7)
+        r_br.pack(fill="x", pady=(0, 6))
+        b_top = tk.Frame(r_br, bg=p["surface_alt"])
+        b_top.pack(fill="x")
+        if b_info.get("hasLocalProfile") or b_info.get("hasSyncedCookies"):
+            b_status = f"独立隔离环境 · 已存登录态（{b_info.get('sizeMB', 0.0)} MB）"
+        elif b_info.get("exists"):
+            b_status = f"独立隔离环境 · 已就绪（{b_info.get('sizeMB', 0.0)} MB）"
+        else:
+            b_status = "独立隔离环境 · 尚未打开（绝不碰日常浏览器）"
+        tk.Label(b_top, text="🌐 内置浏览器（网页操作）", bg=p["surface_alt"], fg=p["ink"], font=("Microsoft YaHei UI", 8, "bold")).pack(side="left")
+        tk.Label(b_top, text=b_status, bg=p["surface_alt"], fg=p["muted"], font=("Microsoft YaHei UI", 8)).pack(side="right")
+
+        b_btns = tk.Frame(r_br, bg=p["surface_alt"])
+        b_btns.pack(fill="x", pady=(5, 0))
+        self._make_btn(
+            b_btns,
+            "🌐 打开内置浏览器",
+            self._open_isolated_browser_action,
+            tone="primary",
+            padx=8,
+            pady=2,
+            font_size=8,
+            bold=True,
+        ).pack(side="left", padx=(0, 5))
+        self._make_btn(
+            b_btns,
+            "📥 导入 Cookies",
+            self._import_cookies_action,
+            padx=8,
+            pady=2,
+            font_size=8,
+        ).pack(side="left", padx=(0, 5))
+        self._make_btn(
+            b_btns,
+            "🧹 清理",
+            self._clear_isolated_browser_action,
+            padx=7,
+            pady=2,
+            font_size=8,
+        ).pack(side="left", padx=(0, 5))
+        self._make_btn(
+            b_btns,
+            "📂 目录",
+            self._open_browser_profile_dir,
+            padx=7,
+            pady=2,
+            font_size=8,
+        ).pack(side="right")
+
+        # 5. 实时版本检查与一键更新卡片（仅绑定 SDAS123F/Gemini-Bridge-Desktop）
         has_upd = bool(self._update_info.get("hasUpdate"))
         upd_bg = p["warn_soft"] if has_upd else p["surface_alt"]
         r4 = tk.Frame(parent, bg=upd_bg, padx=8, pady=7)
@@ -2444,6 +2503,101 @@ class DesktopIslandApp:
             font=("Microsoft YaHei UI", 8),
         ).pack(side="left")
         self._make_btn(foot, "退出", self.shutdown, tone="danger", padx=8, pady=2, font_size=8).pack(side="right")
+
+    def _open_isolated_browser_action(self) -> None:
+        state_dir = self.client.state_dir
+
+        def _worker() -> None:
+            try:
+                open_isolated_browser(state_dir)
+                self._schedule(lambda: (
+                    self.show_toast("已打开独立内置浏览器，登录常用网站后 AI 操作网页自动免重登", "ok", 3.6),
+                    self._render_popup(force=True) if self.active_drawer == "settings" else None,
+                ))
+            except Exception as exc:
+                err_msg = str(exc)
+                self._schedule(lambda m=err_msg: self.show_toast(f"打开内置浏览器失败：{m}", "danger", 4.0))
+
+        threading.Thread(target=_worker, name="bridge-desktop-open-browser", daemon=True).start()
+
+    def _import_cookies_action(self) -> None:
+        """从文件（JSON / Netscape cookies.txt）或剪贴板导入常用网站 Cookies（自动剔除 Google 域名）。"""
+        from tkinter import filedialog
+
+        raw_text = ""
+        # 先弹出文件选择框（支持 Cookie-Editor / EditThisCookie 导出的 .json 或 .txt）
+        try:
+            chosen = filedialog.askopenfilename(
+                parent=self.root,
+                title="选择 Cookies 文件（取消则尝试读取剪贴板 JSON）",
+                filetypes=[("Cookies 文件", "*.json *.txt"), ("所有文件", "*.*")],
+            )
+        except Exception:
+            chosen = ""
+
+        if chosen:
+            try:
+                raw_text = os.path.abspath(chosen)
+                with open(raw_text, "r", encoding="utf-8", errors="ignore") as fh:
+                    raw_text = fh.read()
+            except OSError as exc:
+                self.show_toast(f"读取 Cookies 文件失败：{exc}", "danger", 3.6)
+                return
+        else:
+            # 用户取消选文件时，智能尝试读取剪贴板里的 Cookie-Editor JSON
+            try:
+                clip = self.root.clipboard_get()
+            except Exception:
+                clip = ""
+            if clip and (clip.lstrip().startswith("[") or clip.lstrip().startswith("{") or "\t" in clip):
+                raw_text = clip
+            else:
+                self.show_toast("已取消（支持选择 .json/.txt 文件，或复制 Cookie JSON 后再点）", "warn", 3.6)
+                return
+
+        try:
+            res = import_cookies_to_isolated_browser(self.client.state_dir, raw_text)
+            imp = int(res.get("imported") or 0)
+            skip = int(res.get("skippedGoogle") or 0)
+            extra = f"（已自动排除 {skip} 条 Google 域名）" if skip > 0 else "（已自动排除 Google 域名）"
+            self.show_toast(f"✅ 已导入 {imp} 条 Cookies{extra}，AI 打开内置浏览器自动生效", "ok", 4.0)
+            if self.active_drawer == "settings":
+                self._render_popup(force=True)
+        except Exception as exc:
+            self.show_toast(f"导入 Cookies 失败：{exc}", "danger", 4.0)
+
+    def _clear_isolated_browser_action(self) -> None:
+        state_dir = self.client.state_dir
+
+        def _worker() -> None:
+            try:
+                res = clear_isolated_browser_state(state_dir)
+                locked = int(res.get("locked") or 0)
+                if locked > 0:
+                    msg = "已写入清理标记（部分文件正被打开的内置浏览器占用，关闭窗口后生效）"
+                    tone = "warn"
+                else:
+                    msg = "已清理独立内置浏览器的 Cookies 与登录态（不影响日常浏览器）"
+                    tone = "ok"
+                self._schedule(lambda m=msg, t=tone: (
+                    self.show_toast(m, t, 3.6),
+                    self._render_popup(force=True) if self.active_drawer == "settings" else None,
+                ))
+            except Exception as exc:
+                err_msg = str(exc)
+                self._schedule(lambda m=err_msg: self.show_toast(f"清理登录态失败：{m}", "danger", 3.8))
+
+        threading.Thread(target=_worker, name="bridge-desktop-clear-browser", daemon=True).start()
+
+    def _open_browser_profile_dir(self) -> None:
+        pdir = browser_profile_dir(self.client.state_dir)
+        pdir.mkdir(parents=True, exist_ok=True)
+        try:
+            if os.name == "nt":
+                os.startfile(str(pdir))  # type: ignore[attr-defined]
+            self.show_toast("已打开内置浏览器隔离目录", "ok")
+        except Exception as exc:
+            self.show_toast(f"打开目录失败：{exc}", "danger", 3.2)
 
     def _check_update_async(self, *, force: bool = False, notify_up_to_date: bool = False) -> None:
         if self._update_checking or self._update_applying or self._closing:

@@ -492,6 +492,80 @@ class TestSelfUpdaterAndDoneChime(unittest.TestCase):
         self.assertTrue(wav.startswith(b"RIFF"))
         self.assertGreater(len(wav), 1000)
 
+    def test_isolated_browser_open_and_clear_state(self):
+        from bridge_desktop.browser_helper import (
+            COOKIE_CLEAR_MARKER,
+            COOKIE_SYNC_FILE,
+            browser_profile_dir,
+            clear_isolated_browser_state,
+            get_isolated_browser_info,
+            open_isolated_browser,
+        )
+
+        with tempfile.TemporaryDirectory() as td:
+            state_dir = Path(td) / "state"
+            fake_exe = Path(td) / "chrome.exe"
+            fake_exe.write_bytes(b"MZ")
+            launched: list[list[str]] = []
+
+            info0 = get_isolated_browser_info(state_dir)
+            self.assertFalse(info0["exists"])
+
+            res = open_isolated_browser(state_dir, executable=fake_exe, launcher=lambda cmd: launched.append(cmd))
+            self.assertTrue(res["opened"])
+            self.assertEqual(len(launched), 1)
+            self.assertIn(f"--user-data-dir={browser_profile_dir(state_dir)}", launched[0])
+            self.assertTrue(launched[0][-1].endswith("welcome.html"))
+            self.assertTrue((browser_profile_dir(state_dir) / "welcome.html").is_file())
+
+            # 模拟已有登录态与同步 cookie，并确认清理不会影响 state_dir 下其他文件
+            pdir = browser_profile_dir(state_dir)
+            (pdir / "Default" / "Network").mkdir(parents=True, exist_ok=True)
+            (pdir / "Default" / "Network" / "Cookies").write_bytes(b"demo-cookie")
+            (pdir / COOKIE_SYNC_FILE).write_text('{"count": 3, "cookies": [1, 2, 3]}', encoding="utf-8")
+            keep_other = state_dir / "control.sqlite3"
+            keep_other.write_bytes(b"sqlite-keep")
+
+            info1 = get_isolated_browser_info(state_dir)
+            self.assertTrue(info1["hasLocalProfile"])
+            self.assertTrue(info1["hasSyncedCookies"])
+
+            clr = clear_isolated_browser_state(state_dir)
+            self.assertTrue(clr["cleared"])
+            self.assertFalse((pdir / "Default" / "Network" / "Cookies").exists())
+            self.assertFalse((pdir / COOKIE_SYNC_FILE).exists())
+            self.assertTrue((pdir / COOKIE_CLEAR_MARKER).is_file())
+            self.assertTrue(keep_other.is_file())
+
+    def test_import_cookies_filters_google_and_supports_json_and_netscape(self):
+        from bridge_desktop.browser_helper import (
+            COOKIE_SYNC_FILE,
+            browser_profile_dir,
+            import_cookies_to_isolated_browser,
+        )
+
+        with tempfile.TemporaryDirectory() as td:
+            state_dir = Path(td) / "state"
+            sample_json = json.dumps([
+                {"name": "SESSDATA", "value": "abc", "domain": ".bilibili.com", "path": "/", "secure": True, "httpOnly": True},
+                {"name": "SID", "value": "secret", "domain": ".google.com", "path": "/", "secure": True},
+                {"name": "YSC", "value": "yt", "domain": ".youtube.com", "path": "/"},
+            ])
+            r1 = import_cookies_to_isolated_browser(state_dir, sample_json)
+            self.assertEqual(r1["imported"], 1)
+            self.assertEqual(r1["skippedGoogle"], 2)
+            saved = json.loads((browser_profile_dir(state_dir) / COOKIE_SYNC_FILE).read_text(encoding="utf-8"))
+            self.assertEqual([c["domain"] for c in saved["cookies"]], [".bilibili.com"])
+
+            sample_txt = (
+                "# Netscape HTTP Cookie File\n"
+                ".github.com\tTRUE\t/\tTRUE\t1893456000\tlogged_in\tyes\n"
+                ".accounts.google.com\tTRUE\t/\tTRUE\t1893456000\tHSID\tblocked\n"
+            )
+            r2 = import_cookies_to_isolated_browser(state_dir, sample_txt)
+            self.assertEqual(r2["imported"], 1)
+            self.assertEqual(r2["skippedGoogle"], 1)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
