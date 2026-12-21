@@ -1,0 +1,2516 @@
+"""Gemini Bridge Desktop — 随动吸附「桌面灵动岛」Tkinter + Win32 原生悬浮 UI。"""
+
+from __future__ import annotations
+
+import os
+import threading
+import time
+import tkinter as tk
+from typing import Any
+
+from . import __version__
+from .bridge_client import BridgeClient, BridgeClientError
+from .config import bridge_state_dir, load_config, save_config
+from .memory_store import (
+    CheckpointRecord,
+    MemoryRecord,
+    build_checkpoint_injection_prompt,
+    build_memories_injection_prompt,
+    list_checkpoints,
+    list_memories,
+    list_memory_projects,
+)
+from .memory_studio import MemoryStudioWindow
+from .prompts import (
+    build_compact_prompt,
+    build_memory_recall_prompt,
+    build_memory_save_prompt,
+    build_resume_prompt,
+    mention_prefix,
+)
+from .sound import play_chime_async
+from .win32_dock import (
+    GeminiWindowState,
+    GlobalHotkeyListener,
+    NativeTrayIcon,
+    Rect,
+    apply_floating_window_style,
+    apply_round_region,
+    compute_dock_geometry,
+    detect_windows_dark_mode,
+    enable_high_dpi,
+    find_gemini_desktop_window,
+    focus_and_paste_into_gemini,
+    get_cursor_pos,
+    get_foreground_hwnd,
+    get_work_area,
+    move_window_fast,
+    resolve_toplevel_hwnd,
+    should_island_be_visible,
+)
+
+PALETTES: dict[str, dict[str, Any]] = {
+    "light": {
+        "bg": "#F7F8FC",
+        "surface": "#FFFFFF",
+        "surface_alt": "#EEF2FA",
+        "border": "#D7DFEE",
+        "border_rgb": (215, 223, 238),
+        "ink": "#182033",
+        "muted": "#5C6880",
+        "accent": "#3367E8",
+        "accent_hover": "#2553C7",
+        "accent_soft": "#E8F0FE",
+        "ok": "#189E5C",
+        "ok_soft": "#E4F7ED",
+        "warn": "#D97706",
+        "warn_soft": "#FEF3C7",
+        "danger": "#DC2626",
+        "danger_soft": "#FEE2E2",
+        "btn_bg": "#EEF2FA",
+        "btn_hover": "#E0E7F5",
+        "input_bg": "#FFFFFF",
+        "dark": False,
+    },
+    "dark": {
+        "bg": "#151923",
+        "surface": "#1C2230",
+        "surface_alt": "#242C3D",
+        "border": "#2E384D",
+        "border_rgb": (46, 56, 77),
+        "ink": "#EEF2FA",
+        "muted": "#9AA6BF",
+        "accent": "#5B8CFF",
+        "accent_hover": "#749EFF",
+        "accent_soft": "#223152",
+        "ok": "#34D399",
+        "ok_soft": "#17362C",
+        "warn": "#FBBF24",
+        "warn_soft": "#3D3117",
+        "danger": "#F87171",
+        "danger_soft": "#3F1E22",
+        "btn_bg": "#252E42",
+        "btn_hover": "#303B54",
+        "input_bg": "#11151F",
+        "dark": True,
+    },
+}
+
+POLICY_LABELS: list[tuple[str, str]] = [
+    ("read", "项目只读"),
+    ("write", "项目写入"),
+    ("delete", "移入回收站"),
+    ("command", "项目命令"),
+    ("push", "Git 推送"),
+    ("plugin:machine_ops", "全机读写与任意目录命令"),
+    ("plugin:web", "内置浏览器与 Web 预览"),
+]
+
+DECISION_CHOICES: list[tuple[str, str]] = [
+    ("allow", "允许"),
+    ("ask", "询问"),
+    ("deny", "禁止"),
+]
+
+
+def resolve_palette(theme_setting: str) -> dict[str, Any]:
+    if theme_setting == "dark":
+        return PALETTES["dark"]
+    if theme_setting == "light":
+        return PALETTES["light"]
+    return PALETTES["dark"] if detect_windows_dark_mode() else PALETTES["light"]
+
+
+def format_approval_risk(approval: dict[str, Any]) -> tuple[str, str]:
+    action = str(approval.get("action") or "")
+    impact = str(approval.get("impact") or "").lower()
+    if impact in ("high", "critical") or action.startswith("machine_") or action in ("delete", "push", "power"):
+        return "高权限操作", "danger"
+    return "需要本机确认", "warn"
+
+
+def summarize_tokens(activities: list[dict[str, Any]]) -> str:
+    total = 0
+    for item in activities:
+        try:
+            total += int(item.get("estTokens") or item.get("est_tokens") or 0)
+        except (TypeError, ValueError):
+            pass
+    if total >= 1000:
+        return f"{total / 1000:.1f}K"
+    return str(total)
+
+
+def format_tokens_short(n: int) -> str:
+    val = max(0, int(n))
+    if val >= 1_000_000:
+        return f"{val / 1_000_000:.1f}M".replace(".0M", "M")
+    if val >= 1000:
+        return f"{val // 1000}K" if val >= 10_000 else f"{val / 1000:.1f}K"
+    return str(val)
+
+
+def compute_desktop_context_metrics(
+    activities: list[dict[str, Any]],
+    *,
+    limit_tokens: int = 256000,
+    baseline_seq: int = 0,
+    base_tokens: int = 12000,
+) -> dict[str, Any]:
+    """基于本机 MCP 工具调用历史估算桌面端当前对话负载与警戒水位。"""
+    lim = int(limit_tokens) if int(limit_tokens) in (128000, 256000, 1000000) else 256000
+    tool_tokens = 0
+    tool_calls = 0
+    max_seq = int(baseline_seq or 0)
+    for idx, item in enumerate(activities or []):
+        try:
+            seq_val = int(item.get("seq") or item.get("id_num") or 0)
+        except (TypeError, ValueError):
+            seq_val = 0
+        if seq_val > max_seq:
+            max_seq = seq_val
+        if baseline_seq > 0 and seq_val > 0 and seq_val <= baseline_seq:
+            continue
+        if baseline_seq > 0 and seq_val == 0 and idx >= 0:
+            continue
+        tool_calls += 1
+        try:
+            t = int(item.get("estTokens") or item.get("est_tokens") or 0)
+        except (TypeError, ValueError):
+            t = 0
+        tool_tokens += max(t, 450)
+    total = int(base_tokens) + tool_tokens
+    pct = min(100.0, (total / float(lim)) * 100.0)
+    level = "danger" if pct >= 80.0 else ("warn" if pct >= 55.0 else "ok")
+    return {
+        "totalTokens": total,
+        "baseTokens": int(base_tokens),
+        "toolTokens": tool_tokens,
+        "toolCalls": tool_calls,
+        "limitTokens": lim,
+        "pct": pct,
+        "level": level,
+        "maxSeq": max_seq,
+    }
+
+
+def auto_approve_pending_items(
+    client: BridgeClient,
+    approvals: list[dict[str, Any]],
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """完全自动审批模式：立即在本地放行所有待确认审批，返回 (剩余项, 本轮已放行项)。"""
+    remaining: list[dict[str, Any]] = []
+    approved: list[dict[str, Any]] = []
+    for item in approvals:
+        if item.get("status", "pending") != "pending":
+            continue
+        aid = str(item.get("id") or "")
+        if not aid:
+            remaining.append(item)
+            continue
+        try:
+            client.decide_approval(aid, "allow_once")
+            approved.append(item)
+        except Exception:
+            remaining.append(item)
+    return remaining, approved
+
+
+class DesktopIslandApp:
+    """独立桌面灵动岛主控制器（Tk 主线程渲染 + 后台守护线程轮询）。"""
+
+    BAR_WIDTH = 576
+    BAR_HEIGHT = 46
+    POPUP_WIDTH = 446
+
+    def __init__(
+        self,
+        *,
+        config_dir=None,
+        state_dir=None,
+        force_floating: bool = False,
+        enable_system_hooks: bool = True,
+    ) -> None:
+        enable_high_dpi()
+        self.config_dir = config_dir
+        self.cfg = load_config(config_dir)
+        if force_floating:
+            self.cfg["dockPosition"] = "floating"
+            self.cfg["autoHideWhenUnfocused"] = False
+        self.client = BridgeClient(state_dir or bridge_state_dir(self.cfg.get("bridgeStateDir", "")))
+        self.palette = resolve_palette(self.cfg.get("theme", "auto"))
+
+        # 运行时状态
+        self.dashboard: dict[str, Any] | None = None
+        self.approvals: list[dict[str, Any]] = []
+        self.activities: list[dict[str, Any]] = []
+        self.last_error: str = ""
+        self.active_drawer: str | None = None  # None | "records" | "permissions" | "memory" | "settings"
+        self.selected_project_id: str = ""
+        self.manually_hidden: bool = False
+        self.gemini_state = GeminiWindowState(found=False)
+        self._last_geometry: tuple[int, int, int, int] | None = None
+        self._visible: bool = False
+        self._closing: bool = False
+        self._seen_approval_ids: set[str] = set()
+        self._auto_approved_count: int = 0
+        self._ctx_baseline_seq: int = 0
+        self._toast_text: str = ""
+        self._toast_tone: str = "ok"
+        self._toast_until: float = 0.0
+        self._startup_grace_until: float = time.time() + 6.0
+        self._drag_state: dict[str, Any] | None = None
+        self._poll_inflight: bool = False
+        self._last_popup_sig: str = ""
+        self._memory_studio: MemoryStudioWindow | None = None
+        self._mem_drawer_tab: str = "memories"  # "memories" | "checkpoints" | "projects"
+        self._mem_drawer_search: str = ""
+        self._mem_drawer_list_frame: tk.Frame | None = None
+        self._mem_drawer_canvas: tk.Canvas | None = None
+        self._mem_drawer_tab_btns: dict[str, tk.Label] = {}
+        self._ctx_picker_mode: str | None = None  # None | "resume" | "save" | "recall"
+        self._ctx_resume_sub: str = "checkpoints"  # "checkpoints" | "projects"
+        self._ctx_save_project: str = ""
+        self._ctx_save_kind: str = "auto"
+        self._ctx_save_target_id: str = ""
+        self._ctx_recall_project: str = "all"
+
+        # 构建 Tk 主窗口（胶囊灵动岛）
+        self.root = tk.Tk()
+        self.root.title("Gemini Bridge Desktop")
+        self.root.overrideredirect(True)
+        self.root.attributes("-topmost", bool(self.cfg.get("alwaysOnTop", True)))
+        self.root.configure(bg=self.palette["border"])
+        self.root.resizable(False, False)
+
+        # 上方独立弹层窗口（待审批卡片 / 抽屉 / Toast）
+        self.popup = tk.Toplevel(self.root)
+        self.popup.title("Gemini Bridge Panel")
+        self.popup.overrideredirect(True)
+        self.popup.attributes("-topmost", True)
+        self.popup.configure(bg=self.palette["border"])
+        self.popup.resizable(False, False)
+        self.popup.withdraw()
+
+        self._bar_widgets: dict[str, Any] = {}
+        self._build_bar()
+        self.root.update_idletasks()
+        self._apply_native_styles()
+
+        # 系统托盘 & 全局热键
+        self._hotkey: GlobalHotkeyListener | None = None
+        self._tray: NativeTrayIcon | None = None
+        if enable_system_hooks:
+            self._init_system_hooks()
+
+    def _init_system_hooks(self) -> None:
+        if self.cfg.get("hotkeyEnabled", True):
+            self._hotkey = GlobalHotkeyListener(lambda: self._schedule(self._on_paste_mention))
+            self._hotkey.start()
+        self._tray = NativeTrayIcon(
+            tooltip=f"Gemini Bridge 桌面灵动岛 v{__version__}",
+            on_toggle=lambda: self._schedule(self.toggle_manual_visibility),
+            on_paste_mention=lambda: self._schedule(self._on_paste_mention),
+            on_open_memory=lambda: self._schedule(self.open_memory_studio),
+            on_open_settings=lambda: self._schedule(lambda: self.toggle_drawer("settings", force_open=True)),
+            on_quit=lambda: self._schedule(self.shutdown),
+        )
+        self._tray.start()
+
+    def _schedule(self, fn) -> None:
+        if self._closing:
+            return
+        try:
+            self.root.after(0, fn)
+        except Exception:
+            pass
+
+    def _own_hwnds(self) -> set[int]:
+        out: set[int] = set()
+        for win in (self.root, self.popup):
+            try:
+                wid = int(win.winfo_id())
+                if wid:
+                    out.add(wid)
+                    top = resolve_toplevel_hwnd(wid)
+                    if top:
+                        out.add(top)
+            except Exception:
+                pass
+        if self._memory_studio is not None:
+            out.update(self._memory_studio.hwnds())
+        return out
+
+    def _apply_native_styles(self) -> None:
+        try:
+            apply_floating_window_style(
+                int(self.root.winfo_id()),
+                no_activate=True,
+                always_on_top=bool(self.cfg.get("alwaysOnTop", True)),
+                dark_mode=bool(self.palette["dark"]),
+                border_rgb=self.palette["border_rgb"],
+            )
+            # 抽屉打开时允许用户输入（连接名/路径/记忆搜索/项目库名），仅审批卡/Toast 时保持不抢焦点
+            popup_needs_input = self.active_drawer in ("settings", "memory") or (
+                self.active_drawer == "context" and self._ctx_picker_mode is not None
+            )
+            apply_floating_window_style(
+                int(self.popup.winfo_id()),
+                no_activate=not popup_needs_input,
+                always_on_top=True,
+                dark_mode=bool(self.palette["dark"]),
+                border_rgb=self.palette["border_rgb"],
+            )
+        except Exception:
+            pass
+
+    def _make_btn(
+        self,
+        parent: tk.Widget,
+        text: str,
+        command,
+        *,
+        tone: str = "ghost",
+        padx: int = 8,
+        pady: int = 3,
+        font_size: int = 9,
+        bold: bool = False,
+    ) -> tk.Label:
+        p = self.palette
+        if tone == "primary":
+            bg, fg, hover = p["accent"], "#FFFFFF", p["accent_hover"]
+        elif tone == "ok":
+            bg, fg, hover = p["ok_soft"], p["ok"], p["ok_soft"]
+        elif tone == "warn":
+            bg, fg, hover = p["warn_soft"], p["warn"], p["warn_soft"]
+        elif tone == "danger":
+            bg, fg, hover = p["danger_soft"], p["danger"], p["danger_soft"]
+        else:
+            bg, fg, hover = p["btn_bg"], p["ink"], p["btn_hover"]
+
+        lbl = tk.Label(
+            parent,
+            text=text,
+            bg=bg,
+            fg=fg,
+            padx=padx,
+            pady=pady,
+            cursor="hand2",
+            font=("Microsoft YaHei UI", font_size, "bold" if bold else "normal"),
+        )
+        lbl._gb_base_bg = bg  # type: ignore[attr-defined]
+        lbl._gb_hover_bg = hover  # type: ignore[attr-defined]
+
+        def _enter(_e):
+            try:
+                lbl.configure(bg=lbl._gb_hover_bg)  # type: ignore[attr-defined]
+            except Exception:
+                pass
+
+        def _leave(_e):
+            try:
+                lbl.configure(bg=lbl._gb_base_bg)  # type: ignore[attr-defined]
+            except Exception:
+                pass
+
+        lbl.bind("<Enter>", _enter)
+        lbl.bind("<Leave>", _leave)
+        lbl.bind("<Button-1>", lambda _e: command())
+        return lbl
+
+    def _build_bar(self) -> None:
+        for child in self.root.winfo_children():
+            if child is not self.popup:
+                child.destroy()
+
+        p = self.palette
+        self.root.configure(bg=p["border"])
+        shell = tk.Frame(self.root, bg=p["surface"], padx=10, pady=6)
+        shell.pack(fill="both", expand=True, padx=1, pady=1)
+
+        # 左侧状态点 + 拖拽区 + 状态文字
+        left = tk.Frame(shell, bg=p["surface"])
+        left.pack(side="left", fill="y")
+
+        dot = tk.Canvas(left, width=12, height=12, bg=p["surface"], highlightthickness=0, cursor="fleur")
+        dot_id = dot.create_oval(2, 2, 10, 10, fill=p["muted"], outline="")
+        dot.pack(side="left", padx=(0, 6))
+
+        status_lbl = tk.Label(
+            left,
+            text="连接中…",
+            bg=p["surface"],
+            fg=p["ink"],
+            font=("Microsoft YaHei UI", 9, "bold"),
+            cursor="fleur",
+            anchor="w",
+        )
+        status_lbl.pack(side="left", padx=(0, 4))
+
+        for drag_w in (dot, status_lbl, left, shell):
+            drag_w.bind("<ButtonPress-1>", self._on_drag_start)
+            drag_w.bind("<B1-Motion>", self._on_drag_move)
+            drag_w.bind("<ButtonRelease-1>", self._on_drag_end)
+            drag_w.bind("<Double-Button-1>", self._on_drag_reset)
+
+        # 中间高频动作按钮
+        mid = tk.Frame(shell, bg=p["surface"])
+        mid.pack(side="left", padx=(8, 4))
+
+        mention_btn = self._make_btn(mid, "⚡ 贴 @", self._on_paste_mention, tone="primary", padx=9, pady=3, bold=True)
+        mention_btn.pack(side="left", padx=(0, 5))
+
+        ctx_btn = self._make_btn(mid, "● 12K · 5%", lambda: self.toggle_drawer("context"), padx=7, pady=3)
+        ctx_btn.pack(side="left", padx=(0, 5))
+
+        mem_btn = self._make_btn(mid, "🧠 记忆", lambda: self.toggle_drawer("memory"), padx=8, pady=3)
+        mem_btn.pack(side="left")
+
+        # 右侧功能按钮
+        right = tk.Frame(shell, bg=p["surface"])
+        right.pack(side="right")
+
+        rec_btn = self._make_btn(right, "记录", lambda: self.toggle_drawer("records"), padx=7, pady=3)
+        rec_btn.pack(side="left", padx=(0, 4))
+
+        perm_btn = self._make_btn(right, "权限", lambda: self.toggle_drawer("permissions"), padx=7, pady=3)
+        perm_btn.pack(side="left", padx=(0, 4))
+
+        set_btn = self._make_btn(right, "⚙", lambda: self.toggle_drawer("settings"), padx=6, pady=3)
+        set_btn.pack(side="left", padx=(0, 4))
+
+        dock_icon = "归位" if self.cfg.get("dockPosition") == "floating" else ("贴顶" if self.cfg.get("dockPosition") == "top" else "贴底")
+        dock_btn = self._make_btn(right, dock_icon, self._cycle_dock_mode, padx=6, pady=3)
+        dock_btn.pack(side="left", padx=(0, 4))
+
+        hide_btn = self._make_btn(right, "—", self.hide_to_tray, padx=6, pady=3)
+        hide_btn.pack(side="left")
+
+        self._bar_widgets = {
+            "shell": shell,
+            "dot": dot,
+            "dot_id": dot_id,
+            "status_lbl": status_lbl,
+            "ctx_btn": ctx_btn,
+            "mem_btn": mem_btn,
+            "rec_btn": rec_btn,
+            "perm_btn": perm_btn,
+            "set_btn": set_btn,
+            "dock_btn": dock_btn,
+        }
+
+    # --- 拖拽自由微调 / 悬浮定位 ---
+
+    def _measure_bar_size(self) -> tuple[int, int]:
+        try:
+            self.root.update_idletasks()
+            w = max(460, int(self.root.winfo_reqwidth()))
+            h = max(38, int(self.root.winfo_reqheight()))
+            return w, h
+        except Exception:
+            return self.BAR_WIDTH, self.BAR_HEIGHT
+
+    def _on_drag_start(self, event) -> None:
+        cur = get_cursor_pos()
+        sx, sy = cur if cur is not None else (int(event.x_root), int(event.y_root))
+        wx, wy = int(self.root.winfo_x()), int(self.root.winfo_y())
+        bw, bh = self._last_geometry[:2] if self._last_geometry else self._measure_bar_size()
+        dock_pos = str(self.cfg.get("dockPosition", "bottom"))
+        rect = self.gemini_state.rect if (self.gemini_state.found and not self.gemini_state.minimized) else None
+
+        in_gemini = dock_pos in ("bottom", "top") and rect is not None and rect.width > bw + 16 and rect.height > bh + 48
+        if in_gemini and rect is not None:
+            min_x, max_x = rect.left + 8, rect.right - bw - 8
+            min_y, max_y = rect.top + 36, rect.bottom - bh - 6
+        else:
+            work = get_work_area()
+            min_x, max_x = work.left + 8, work.right - bw - 8
+            min_y, max_y = work.top + 8, work.bottom - bh - 8
+
+        popup_hwnd = 0
+        popup_dx = 0
+        popup_dy = 0
+        if self._last_popup_sig != "none":
+            try:
+                if self.popup.winfo_viewable():
+                    popup_hwnd = int(self.popup.winfo_id())
+                    popup_dx = int(self.popup.winfo_x()) - wx
+                    popup_dy = int(self.popup.winfo_y()) - wy
+            except Exception:
+                popup_hwnd = 0
+
+        self._drag_state = {
+            "sx": sx,
+            "sy": sy,
+            "wx": wx,
+            "wy": wy,
+            "nx": wx,
+            "ny": wy,
+            "bw": bw,
+            "bh": bh,
+            "min_x": min_x,
+            "max_x": max(min_x, max_x),
+            "min_y": min_y,
+            "max_y": max(min_y, max_y),
+            "in_gemini": in_gemini,
+            "dock_pos": dock_pos,
+            "rect": rect,
+            "root_hwnd": resolve_toplevel_hwnd(int(self.root.winfo_id())),
+            "popup_hwnd": resolve_toplevel_hwnd(popup_hwnd) if popup_hwnd else 0,
+            "popup_dx": popup_dx,
+            "popup_dy": popup_dy,
+            "moved": False,
+        }
+
+    def _on_drag_move(self, event) -> None:
+        st = self._drag_state
+        if not st:
+            return
+        cur = get_cursor_pos()
+        cx, cy = cur if cur is not None else (int(event.x_root), int(event.y_root))
+        dx = cx - st["sx"]
+        dy = cy - st["sy"]
+        if not st["moved"] and abs(dx) < 3 and abs(dy) < 3:
+            return
+        nx = max(st["min_x"], min(st["max_x"], st["wx"] + dx))
+        ny = max(st["min_y"], min(st["max_y"], st["wy"] + dy))
+        if st["moved"] and nx == st["nx"] and ny == st["ny"]:
+            return
+        st["moved"] = True
+        st["nx"] = nx
+        st["ny"] = ny
+        # 直接走 Win32 SetWindowPos 原生位移动画，零 Tk 布局重算、零圆角重建
+        move_window_fast(st["root_hwnd"], nx, ny)
+        if st["popup_hwnd"]:
+            move_window_fast(st["popup_hwnd"], nx + st["popup_dx"], ny + st["popup_dy"])
+
+    def _on_drag_end(self, _event) -> None:
+        st = self._drag_state
+        self._drag_state = None
+        if not st or not st["moved"]:
+            return
+        nx, ny, bw, bh = st["nx"], st["ny"], st["bw"], st["bh"]
+        rect = st["rect"]
+        if st["in_gemini"] and rect is not None:
+            base_x = rect.left + (rect.width - bw) // 2
+            self.cfg["offsetX"] = int(nx - base_x)
+            if st["dock_pos"] == "top":
+                self.cfg["offsetY"] = int(ny - (rect.top + 42))
+            else:
+                self.cfg["offsetY"] = int((rect.bottom - bh) - ny)
+        else:
+            self.cfg["floatingX"] = int(nx)
+            self.cfg["floatingY"] = int(ny)
+
+        self.root.geometry(f"{bw}x{bh}+{nx}+{ny}")
+        self._last_geometry = (bw, bh, nx, ny)
+        self._reposition_popup()
+        save_config(self.cfg, self.config_dir)
+        self._update_bar_visuals()
+
+    def _on_drag_reset(self, _event) -> None:
+        """双击左侧状态区：一键重置吸附偏移量，居中贴合 Gemini 桌面端。"""
+        if self.cfg.get("dockPosition") == "floating":
+            self.cfg["dockPosition"] = "bottom"
+            self.cfg["autoHideWhenUnfocused"] = True
+        self.cfg["offsetX"] = 0
+        self.cfg["offsetY"] = 10
+        save_config(self.cfg, self.config_dir)
+        self._update_bar_visuals()
+        self._tick_dock(force=True)
+        self.show_toast("已居中归位至 Gemini 桌面端", "ok")
+
+    # --- 核心动作 ---
+
+    def show_toast(self, text: str, tone: str = "ok", duration_sec: float = 2.6) -> None:
+        self._toast_text = text
+        self._toast_tone = tone
+        self._toast_until = time.time() + duration_sec
+        self._render_popup(force=True)
+
+    def _paste_text_action(self, text: str, label: str, *, new_chat: bool = False) -> None:
+        paste = bool(self.cfg.get("pasteDirectlyIntoGemini", True))
+        hwnd = self.gemini_state.hwnd if self.gemini_state.found else 0
+        if self.active_drawer is not None:
+            self.active_drawer = None
+            self._last_popup_sig = "none"
+            self.popup.withdraw()
+            self._apply_native_styles()
+            self._update_bar_visuals()
+
+        def _worker() -> None:
+            ok, msg = focus_and_paste_into_gemini(text, hwnd, paste=paste, new_chat=new_chat)
+            self._schedule(lambda: self.show_toast(f"{label}：{msg}", "ok" if ok else "danger"))
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _on_paste_mention(self) -> None:
+        name = self.cfg.get("connectorName", "Gemini Bridge")
+        self._paste_text_action(mention_prefix(name), f"@{name}")
+
+    def _on_paste_compact(self) -> None:
+        name = self.cfg.get("connectorName", "Gemini Bridge")
+        self._paste_text_action(build_compact_prompt(name), "/compact")
+
+    def _open_memory_dir(self, kind: str = "memory") -> None:
+        def _worker() -> None:
+            try:
+                self.client.open_memory_dir(kind=kind)
+                label = "记忆文件夹" if kind == "memory" else "检查点文件夹"
+                self._schedule(lambda: self.show_toast(f"已打开{label}", "ok"))
+            except Exception as exc:
+                self._schedule(lambda: self.show_toast(f"打开目录失败：{exc}", "danger", 3.5))
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _cycle_dock_mode(self) -> None:
+        # 顶栏快捷按钮只在「贴底 / 贴顶」之间切换并居中归位，防止误切为脱离桌面端的全局悬浮
+        cur = self.cfg.get("dockPosition", "bottom")
+        nxt = "top" if cur == "bottom" else "bottom"
+        self.cfg["dockPosition"] = nxt
+        self.cfg["offsetX"] = 0
+        self.cfg["offsetY"] = 10
+        self.cfg["autoHideWhenUnfocused"] = True
+        save_config(self.cfg, self.config_dir)
+        names = {"bottom": "吸附在 Gemini 底部", "top": "吸附在 Gemini 顶部"}
+        self._update_bar_visuals()
+        self._tick_dock(force=True)
+        self.show_toast(f"停靠模式：{names[nxt]}", "ok")
+
+    def hide_to_tray(self) -> None:
+        self.manually_hidden = True
+        self.active_drawer = None
+        self.popup.withdraw()
+        self.root.withdraw()
+        self._visible = False
+
+    def toggle_manual_visibility(self) -> None:
+        if self.manually_hidden or not self._visible:
+            self.manually_hidden = False
+            self.root.deiconify()
+            self._visible = True
+            self._tick_dock(force=True)
+        else:
+            self.hide_to_tray()
+
+    def toggle_drawer(self, tab: str, *, force_open: bool = False) -> None:
+        if not force_open and self.active_drawer == tab:
+            self.active_drawer = None
+        else:
+            self.manually_hidden = False
+            self.active_drawer = tab
+        self._apply_native_styles()
+        self._update_bar_visuals()
+        self._render_popup(force=True)
+        if self.active_drawer is not None:
+            self._trigger_poll_now()
+
+    # --- 后台轮询与状态刷新 ---
+
+    def _trigger_poll_now(self) -> None:
+        if self._poll_inflight or self._closing:
+            return
+        self._poll_inflight = True
+
+        def _worker() -> None:
+            dash = None
+            approvals: list[dict[str, Any]] = []
+            auto_approved: list[dict[str, Any]] = []
+            activities: list[dict[str, Any]] = []
+            err = ""
+            auto_mode = bool(self.cfg.get("autoApproveAll", False))
+            try:
+                dash = self.client.get_dashboard()
+                svc_state = (dash.get("service") or {}).get("state")
+                if svc_state == "ready":
+                    approvals = self.client.list_approvals()
+                    if auto_mode and approvals:
+                        approvals, auto_approved = auto_approve_pending_items(self.client, approvals)
+                    if self.active_drawer in ("records", "context", None):
+                        activities = self.client.list_activity()
+            except Exception as exc:
+                err = str(exc)
+
+            def _apply() -> None:
+                self._poll_inflight = False
+                self._apply_poll_result(dash, approvals, activities, err, auto_approved=auto_approved)
+
+            self._schedule(_apply)
+
+        threading.Thread(target=_worker, name="bridge-desktop-poll", daemon=True).start()
+
+    def _apply_poll_result(
+        self,
+        dash: dict[str, Any] | None,
+        approvals: list[dict[str, Any]],
+        activities: list[dict[str, Any]],
+        err: str,
+        *,
+        auto_approved: list[dict[str, Any]] | None = None,
+    ) -> None:
+        self.dashboard = dash
+        self.last_error = err
+        pending = [a for a in approvals if a.get("status", "pending") == "pending"]
+        self.approvals = pending
+        if activities:
+            self.activities = activities[:20]
+
+        if auto_approved:
+            self._auto_approved_count += len(auto_approved)
+            if self._visible and self.active_drawer is None:
+                last_item = auto_approved[-1]
+                label = str(last_item.get("summary") or last_item.get("action") or "本机操作").replace("\n", " ")
+                self._toast_text = f"⚡ 已自动放行：{label[:26]}"
+                self._toast_tone = "ok"
+                self._toast_until = time.time() + 1.8
+
+        # 维护当前选中项目
+        projects = (dash or {}).get("projects") or []
+        if projects and not any(pr.get("id") == self.selected_project_id for pr in projects):
+            default_proj = next((pr for pr in projects if pr.get("isDefault")), projects[0])
+            self.selected_project_id = str(default_proj.get("id") or "")
+
+        # 新到达待确认审批 -> 响提示音 + 自动亮起
+        new_ids = [str(a.get("id") or "") for a in pending if str(a.get("id") or "") not in self._seen_approval_ids]
+        for aid in new_ids:
+            if aid:
+                self._seen_approval_ids.add(aid)
+        if new_ids and self.cfg.get("soundEnabled", True):
+            _, risk_tone = format_approval_risk(pending[0])
+            play_chime_async("high" if risk_tone == "danger" else "normal", int(self.cfg.get("soundVolume", 80)))
+
+        # 清理已过期审批 ID 集合，防止长期运行膨胀
+        active_id_set = {str(a.get("id") or "") for a in pending}
+        if len(self._seen_approval_ids) > 128:
+            self._seen_approval_ids = active_id_set
+
+        self._update_bar_visuals()
+        self._render_popup(force=False)
+
+    def _update_bar_visuals(self) -> None:
+        w = self._bar_widgets
+        if not w:
+            return
+        p = self.palette
+        svc = (self.dashboard or {}).get("service") or {}
+        svc_state = svc.get("state") or ("error" if self.last_error else "offline")
+        active_calls = (self.dashboard or {}).get("activeCalls") or []
+        mem_info = (self.dashboard or {}).get("memoryInfo") or {}
+
+        if self.approvals:
+            dot_color = p["warn"]
+            status_text = f"待审批 ({len(self.approvals)})"
+        elif active_calls:
+            dot_color = p["accent"]
+            action_name = str(active_calls[0].get("action") or "运行中")
+            status_text = f"执行: {action_name[:12]}"
+        elif svc_state == "ready":
+            dot_color = p["ok"]
+            proj = self.selected_project_id or "Bridge 就绪"
+            status_text = proj[:20]
+        else:
+            dot_color = p["danger"]
+            status_text = "Bridge 未启动"
+
+        w["dot"].itemconfig(w["dot_id"], fill=dot_color)
+        w["status_lbl"].configure(text=status_text, fg=p["warn"] if self.approvals else p["ink"])
+
+        mem_cnt = mem_info.get("memoryCount")
+        w["mem_btn"].configure(text=f"🧠 记忆 {mem_cnt}" if isinstance(mem_cnt, int) else "🧠 记忆")
+
+        cm = compute_desktop_context_metrics(
+            self.activities,
+            limit_tokens=int(self.cfg.get("contextLimitTokens", 256000)),
+            baseline_seq=self._ctx_baseline_seq,
+        )
+        ctx_text = f"● {format_tokens_short(cm['totalTokens'])} · {int(round(cm['pct']))}%"
+        w["ctx_btn"].configure(text=ctx_text)
+
+        dock_pos = self.cfg.get("dockPosition", "bottom")
+        dock_icon = "归位" if dock_pos == "floating" else ("贴顶" if dock_pos == "top" else "贴底")
+        w["dock_btn"].configure(text=dock_icon)
+
+        auto_mode = bool(self.cfg.get("autoApproveAll", False))
+        w["perm_btn"].configure(text="⚡全自动" if auto_mode else "权限")
+
+        # 高亮当前打开的抽屉按钮（上下文水位随负载变色；全自动模式未展开时以绿色胶囊提示）
+        for key, tab_id in (
+            ("ctx_btn", "context"),
+            ("mem_btn", "memory"),
+            ("rec_btn", "records"),
+            ("perm_btn", "permissions"),
+            ("set_btn", "settings"),
+        ):
+            btn = w[key]
+            active = self.active_drawer == tab_id
+            if active:
+                bg, fg = p["accent_soft"], p["accent"]
+            elif key == "ctx_btn":
+                if cm["level"] == "danger":
+                    bg, fg = p["danger_soft"], p["danger"]
+                elif cm["level"] == "warn":
+                    bg, fg = p["warn_soft"], p["warn"]
+                else:
+                    bg, fg = p["btn_bg"], p["ok"]
+            elif key == "perm_btn" and auto_mode:
+                bg, fg = p["ok_soft"], p["ok"]
+            else:
+                bg, fg = p["btn_bg"], p["ink"]
+            btn._gb_base_bg = bg  # type: ignore[attr-defined]
+            btn.configure(bg=bg, fg=fg)
+
+    # --- 弹窗 / 审批卡 / 抽屉渲染 ---
+
+    def _popup_signature(self) -> str:
+        toast_active = time.time() < self._toast_until and bool(self._toast_text)
+        if self.approvals:
+            a = self.approvals[0]
+            return f"apr:{a.get('id')}:{len(self.approvals)}:{int(toast_active)}:{self._toast_text}"
+        if self.active_drawer:
+            if self.active_drawer == "records":
+                act_sig = ",".join(str(x.get("id") or x.get("seq") or "") for x in self.activities[:6])
+                call_sig = ",".join(str(c.get("id") or "") for c in ((self.dashboard or {}).get("activeCalls") or []))
+                return f"drawer:records:{act_sig}:{call_sig}:{int(toast_active)}:{self._toast_text}"
+            if self.active_drawer == "permissions":
+                pols = (self.dashboard or {}).get("policies") or []
+                revs = ",".join(f"{x.get('projectId')}:{x.get('revision')}" for x in pols)
+                auto_flag = int(bool(self.cfg.get("autoApproveAll", False)))
+                return f"drawer:perm:{self.selected_project_id}:{revs}:{auto_flag}:{self._auto_approved_count}:{int(toast_active)}:{self._toast_text}"
+            if self.active_drawer == "context":
+                mi = (self.dashboard or {}).get("memoryInfo") or {}
+                lim = self.cfg.get("contextLimitTokens", 256000)
+                return (
+                    f"drawer:ctx:{lim}:{self._ctx_baseline_seq}:{len(self.activities)}:"
+                    f"{self._ctx_picker_mode}:{self._ctx_resume_sub}:{self._ctx_save_project}:"
+                    f"{self._ctx_save_kind}:{self._ctx_save_target_id}:{self._ctx_recall_project}:"
+                    f"{mi.get('enabled')}:{mi.get('memoryCount')}:{mi.get('checkpointCount')}:{int(toast_active)}:{self._toast_text}"
+                )
+            if self.active_drawer == "memory":
+                mi = (self.dashboard or {}).get("memoryInfo") or {}
+                return f"drawer:mem:{mi.get('enabled')}:{mi.get('memoryCount')}:{mi.get('customMemoryDir')}:{int(toast_active)}:{self._toast_text}"
+            return f"drawer:{self.active_drawer}:{int(toast_active)}:{self._toast_text}"
+        if toast_active:
+            return f"toast:{self._toast_tone}:{self._toast_text}"
+        return "none"
+
+    def _render_popup(self, *, force: bool = False) -> None:
+        sig = self._popup_signature()
+        if sig == "none":
+            if self._last_popup_sig != "none":
+                self._last_popup_sig = "none"
+                self.popup.withdraw()
+            return
+        if not force and sig == self._last_popup_sig:
+            self._reposition_popup()
+            return
+        # 编辑设置/记忆搜索/选择器输入框期间，非强制重绘不销毁焦点
+        if not force and not self.approvals and (
+            self.active_drawer in ("settings", "memory")
+            or (self.active_drawer == "context" and self._ctx_picker_mode is not None)
+        ):
+            return
+        self._last_popup_sig = sig
+
+        for ch in self.popup.winfo_children():
+            ch.destroy()
+
+        p = self.palette
+        self.popup.configure(bg=p["border"])
+        outer = tk.Frame(self.popup, bg=p["surface"], padx=12, pady=10)
+        outer.pack(fill="both", expand=True, padx=1, pady=1)
+
+        if time.time() < self._toast_until and self._toast_text:
+            t_bg = p["ok_soft"] if self._toast_tone == "ok" else (p["danger_soft"] if self._toast_tone == "danger" else p["warn_soft"])
+            t_fg = p["ok"] if self._toast_tone == "ok" else (p["danger"] if self._toast_tone == "danger" else p["warn"])
+            tk.Label(
+                outer,
+                text=self._toast_text,
+                bg=t_bg,
+                fg=t_fg,
+                padx=8,
+                pady=4,
+                anchor="w",
+                justify="left",
+                wraplength=self.POPUP_WIDTH - 44,
+                font=("Microsoft YaHei UI", 9, "bold"),
+            ).pack(fill="x", pady=(0, 8 if (self.approvals or self.active_drawer) else 0))
+
+        if self.approvals:
+            self._render_approval_card(outer, self.approvals[0])
+        elif self.active_drawer == "context":
+            self._render_context_drawer(outer)
+        elif self.active_drawer == "records":
+            self._render_records_drawer(outer)
+        elif self.active_drawer == "permissions":
+            self._render_permissions_drawer(outer)
+        elif self.active_drawer == "memory":
+            self._render_memory_drawer(outer)
+        elif self.active_drawer == "settings":
+            self._render_settings_drawer(outer)
+
+        self.popup.update_idletasks()
+        self._reposition_popup()
+        self.popup.deiconify()
+        self._apply_native_styles()
+
+    def _render_approval_card(self, parent: tk.Frame, apr: dict[str, Any]) -> None:
+        p = self.palette
+        risk_label, risk_tone = format_approval_risk(apr)
+        badge_bg = p["danger_soft"] if risk_tone == "danger" else p["warn_soft"]
+        badge_fg = p["danger"] if risk_tone == "danger" else p["warn"]
+
+        head = tk.Frame(parent, bg=p["surface"])
+        head.pack(fill="x")
+        tk.Label(
+            head,
+            text=f"⚠ {risk_label} · {apr.get('action', '')}",
+            bg=badge_bg,
+            fg=badge_fg,
+            padx=7,
+            pady=2,
+            font=("Microsoft YaHei UI", 9, "bold"),
+        ).pack(side="left")
+        if len(self.approvals) > 1:
+            tk.Label(
+                head,
+                text=f"共 {len(self.approvals)} 项待确认",
+                bg=p["surface"],
+                fg=p["muted"],
+                font=("Microsoft YaHei UI", 9),
+            ).pack(side="right")
+
+        summary = str(apr.get("summary") or "请求执行本机操作")
+        tk.Label(
+            parent,
+            text=summary,
+            bg=p["surface"],
+            fg=p["ink"],
+            justify="left",
+            anchor="w",
+            wraplength=self.POPUP_WIDTH - 40,
+            font=("Microsoft YaHei UI", 10, "bold"),
+        ).pack(fill="x", pady=(8, 4))
+
+        targets = apr.get("targets") or []
+        if targets:
+            box = tk.Label(
+                parent,
+                text="\n".join(str(t) for t in targets[:4]),
+                bg=p["surface_alt"],
+                fg=p["muted"],
+                justify="left",
+                anchor="w",
+                padx=8,
+                pady=6,
+                wraplength=self.POPUP_WIDTH - 56,
+                font=("Consolas", 9),
+            )
+            box.pack(fill="x", pady=(0, 8))
+
+        aid = str(apr.get("id") or "")
+        actions = tk.Frame(parent, bg=p["surface"])
+        actions.pack(fill="x")
+
+        allow_opts = apr.get("allowOptions") or [{"decision": "allow_once", "label": "允许一次"}]
+        for idx, opt in enumerate(allow_opts[:2]):
+            dec = str(opt.get("decision") or "allow_once")
+            lbl = str(opt.get("label") or ("允许一次" if idx == 0 else "允许全部"))
+            tone = "primary" if idx == 0 else "ok"
+            self._make_btn(
+                actions,
+                lbl,
+                lambda a_id=aid, d=dec: self._submit_decision(a_id, d),
+                tone=tone,
+                padx=12,
+                pady=5,
+                bold=True,
+            ).pack(side="left", padx=(0, 6))
+
+        self._make_btn(
+            actions,
+            "拒绝",
+            lambda a_id=aid: self._submit_decision(a_id, "deny"),
+            tone="danger",
+            padx=12,
+            pady=5,
+            bold=True,
+        ).pack(side="right")
+
+    def _submit_decision(self, approval_id: str, decision: str) -> None:
+        def _worker() -> None:
+            try:
+                self.client.decide_approval(approval_id, decision)
+                msg = "已拒绝该操作" if decision == "deny" else "已批准并放行"
+                self._schedule(lambda: (self.show_toast(msg, "ok"), self._trigger_poll_now()))
+            except Exception as exc:
+                self._schedule(lambda: self.show_toast(f"审批提交失败：{exc}", "danger", 3.5))
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _render_drawer_header(self, parent: tk.Frame, title: str, right_text: str = "") -> None:
+        p = self.palette
+        head = tk.Frame(parent, bg=p["surface"])
+        head.pack(fill="x", pady=(0, 8))
+        tk.Label(
+            head,
+            text=title,
+            bg=p["surface"],
+            fg=p["ink"],
+            font=("Microsoft YaHei UI", 10, "bold"),
+        ).pack(side="left")
+        self._make_btn(head, "✕", lambda: self.toggle_drawer(self.active_drawer or ""), padx=6, pady=1).pack(side="right")
+        if right_text:
+            tk.Label(
+                head,
+                text=right_text,
+                bg=p["surface"],
+                fg=p["muted"],
+                font=("Microsoft YaHei UI", 9),
+            ).pack(side="right", padx=(0, 8))
+
+    def _reset_context_meter(self) -> None:
+        cm = compute_desktop_context_metrics(
+            self.activities,
+            limit_tokens=int(self.cfg.get("contextLimitTokens", 256000)),
+            baseline_seq=self._ctx_baseline_seq,
+        )
+        self._ctx_baseline_seq = max(self._ctx_baseline_seq, int(cm["maxSeq"] or 0), 1)
+        self._update_bar_visuals()
+        self._render_popup(force=True)
+        self.show_toast("已归零本轮上下文估算计数", "ok")
+
+    def _set_context_limit(self, limit_val: int) -> None:
+        self.cfg["contextLimitTokens"] = int(limit_val)
+        save_config(self.cfg, self.config_dir)
+        self._update_bar_visuals()
+        self._render_popup(force=True)
+
+    def _render_context_drawer(self, parent: tk.Frame) -> None:
+        p = self.palette
+        lim = int(self.cfg.get("contextLimitTokens", 256000))
+        cm = compute_desktop_context_metrics(self.activities, limit_tokens=lim, baseline_seq=self._ctx_baseline_seq)
+        mi = (self.dashboard or {}).get("memoryInfo") or {}
+        auto_mem_on = bool(mi.get("enabled", True))
+        mem_dir_str, _ = self._get_memory_dirs()
+        mem_cnt = int(mi.get("memoryCount") or 0)
+        pin_cnt = int(mi.get("pinnedCount") or 0)
+        ckpt_cnt = int(mi.get("checkpointCount") or 0)
+        tracked_cnt = int(mi.get("trackedFilesCount") or 0)
+
+        # 顶栏：标题 + 归零 / 返回 + 关闭
+        head = tk.Frame(parent, bg=p["surface"])
+        head.pack(fill="x", pady=(0, 8))
+        mode_titles = {
+            "resume": "🚀 选择接取的检查点 / 记忆库",
+            "save": "📌 选择存入的目标项目 / 记忆",
+            "recall": "🔍 选择拉取的项目记忆库 / 记忆",
+        }
+        tk.Label(
+            head,
+            text=mode_titles.get(self._ctx_picker_mode or "", "⚡ 上下文窗口与压缩"),
+            bg=p["surface"],
+            fg=p["ink"],
+            font=("Microsoft YaHei UI", 10, "bold"),
+        ).pack(side="left")
+        self._make_btn(head, "✕", lambda: self.toggle_drawer("context"), padx=6, pady=1).pack(side="right")
+        if self._ctx_picker_mode is not None:
+            self._make_btn(head, "← 返回概览", lambda: self._set_ctx_picker(None), padx=7, pady=2, font_size=8).pack(side="right", padx=(0, 4))
+            self._render_context_picker(parent, cm)
+            return
+        self._make_btn(head, "↺ 新对话归零", self._reset_context_meter, padx=7, pady=2, font_size=8).pack(side="right", padx=(0, 4))
+
+        # 1. 水位概览卡片
+        lvl_fg = p["danger"] if cm["level"] == "danger" else (p["warn"] if cm["level"] == "warn" else p["ok"])
+        lvl_txt = "建议压缩" if cm["level"] == "danger" else ("已过半" if cm["level"] == "warn" else "充裕")
+        card = tk.Frame(parent, bg=p["surface_alt"], padx=10, pady=8)
+        card.pack(fill="x", pady=(0, 8))
+
+        c_head = tk.Frame(card, bg=p["surface_alt"])
+        c_head.pack(fill="x")
+        tk.Label(
+            c_head,
+            text=f"~{format_tokens_short(cm['totalTokens'])} / {format_tokens_short(cm['limitTokens'])}",
+            bg=p["surface_alt"],
+            fg=p["ink"],
+            font=("Microsoft YaHei UI", 11, "bold"),
+        ).pack(side="left")
+        tk.Label(
+            c_head,
+            text=f"{lvl_txt} · {cm['pct']:.1f}%",
+            bg=p["surface_alt"],
+            fg=lvl_fg,
+            font=("Microsoft YaHei UI", 9, "bold"),
+        ).pack(side="right")
+
+        # 进度条
+        bar_w = 430
+        bar_c = tk.Canvas(card, width=bar_w, height=7, bg=p["border"], highlightthickness=0)
+        fill_w = max(8, int(bar_w * min(100.0, cm["pct"]) / 100.0))
+        bar_c.create_rectangle(0, 0, fill_w, 7, fill=lvl_fg, outline="")
+        bar_c.pack(fill="x", pady=(6, 7))
+
+        # 3 列统计胶囊
+        stats = tk.Frame(card, bg=p["surface_alt"])
+        stats.pack(fill="x", pady=(0, 7))
+        for idx, (k, v) in enumerate(
+            (
+                ("本轮工具调用", f"{cm['toolCalls']} 次"),
+                ("工具吞吐估算", format_tokens_short(cm["toolTokens"])),
+                ("基础底噪 + 合计", format_tokens_short(cm["totalTokens"])),
+            )
+        ):
+            box = tk.Frame(stats, bg=p["surface"], padx=8, pady=4)
+            box.grid(row=0, column=idx, sticky="ew", padx=(0 if idx == 0 else 5, 0))
+            tk.Label(box, text=k, bg=p["surface"], fg=p["muted"], anchor="w", font=("Microsoft YaHei UI", 8)).pack(fill="x")
+            tk.Label(box, text=v, bg=p["surface"], fg=p["ink"], anchor="w", font=("Microsoft YaHei UI", 9, "bold")).pack(fill="x")
+            stats.columnconfigure(idx, weight=1)
+
+        # 警戒线 3 档切换
+        lim_row = tk.Frame(card, bg=p["surface_alt"])
+        lim_row.pack(fill="x")
+        tk.Label(lim_row, text="警戒线：", bg=p["surface_alt"], fg=p["muted"], font=("Microsoft YaHei UI", 8)).pack(side="left")
+        for val, lbl in ((1000000, "1M 满血"), (256000, "256K 均衡"), (128000, "128K 极速")):
+            active = lim == val
+            self._make_btn(
+                lim_row,
+                lbl,
+                lambda v=val: self._set_context_limit(v),
+                tone="primary" if active else "ghost",
+                padx=8,
+                pady=2,
+                font_size=8,
+                bold=active,
+            ).pack(side="right", padx=(4, 0))
+
+        # 2. 自动防失忆与记忆位置卡片
+        mem_card = tk.Frame(parent, bg=p["surface_alt"], padx=10, pady=8)
+        mem_card.pack(fill="x", pady=(0, 8))
+        mh = tk.Frame(mem_card, bg=p["surface_alt"])
+        mh.pack(fill="x")
+        tk.Label(mh, text="📁 自动防失忆与记忆位置", bg=p["surface_alt"], fg=p["ink"], font=("Microsoft YaHei UI", 9, "bold")).pack(side="left")
+        self._make_btn(
+            mh,
+            "已开启" if auto_mem_on else "已关闭",
+            lambda nxt=(not auto_mem_on): self._toggle_auto_memory(nxt),
+            tone="ok" if auto_mem_on else "ghost",
+            padx=8,
+            pady=1,
+            font_size=8,
+            bold=True,
+        ).pack(side="right")
+
+        tk.Label(
+            mem_card,
+            text=f"记忆 {mem_cnt} 条（置顶 {pin_cnt}）· 快照 {ckpt_cnt} 份 · 追踪 {tracked_cnt} 文件",
+            bg=p["surface_alt"],
+            fg=p["muted"],
+            anchor="w",
+            font=("Microsoft YaHei UI", 8),
+        ).pack(fill="x", pady=(4, 4))
+        tk.Label(
+            mem_card,
+            text=mem_dir_str,
+            bg=p["surface"],
+            fg=p["muted"],
+            anchor="w",
+            padx=7,
+            pady=4,
+            font=("Consolas", 8),
+        ).pack(fill="x", pady=(0, 6))
+
+        dir_row = tk.Frame(mem_card, bg=p["surface_alt"])
+        dir_row.pack(fill="x")
+        self._make_btn(dir_row, "📂 记忆文件夹", lambda: self._open_memory_dir("memory"), padx=8, pady=3, font_size=8).pack(side="left", padx=(0, 5))
+        self._make_btn(dir_row, "📦 检查点目录", lambda: self._open_memory_dir("checkpoints"), padx=8, pady=3, font_size=8).pack(side="left", padx=(0, 5))
+        self._make_btn(dir_row, "更改位置", self._pick_and_set_memory_dir, padx=8, pady=3, font_size=8).pack(side="left")
+
+        # 3. 核心动作区：主按钮 + 2x2 快捷卡片
+        name = str(self.cfg.get("connectorName", "Gemini Bridge"))
+        latest_ckpt = str(mi.get("latestCheckpointId") or "")
+
+        main_row = tk.Frame(parent, bg=p["surface"])
+        main_row.pack(fill="x", pady=(0, 7))
+        self._make_btn(
+            main_row,
+            "📦 一键压缩并保存检查点 (/compact)",
+            self._on_paste_compact,
+            tone="primary",
+            padx=10,
+            pady=6,
+            font_size=9,
+            bold=True,
+        ).pack(side="left", fill="x", expand=True, padx=(0, 6))
+        self._make_btn(main_row, "⚡ 唤醒 @", self._on_paste_mention, padx=10, pady=6, font_size=9).pack(side="right")
+
+        grid = tk.Frame(parent, bg=p["surface"])
+        grid.pack(fill="x")
+
+        cards = [
+            ("🚀 选择续接记忆库 / 快照", "挑选指定检查点或项目记忆接入新对话", lambda: self._set_ctx_picker("resume")),
+            ("🧠 打开可视化记忆库", "完整浏览 / 多选 / 新建 / 编辑删除", lambda: self.toggle_drawer("memory", force_open=True)),
+            ("📌 存入指定项目记忆库", "选定目标项目或追加到某条已有记忆", lambda: self._set_ctx_picker("save")),
+            ("🔍 选择拉取项目记忆", "按项目或单条记忆精准注入 / 拉取", lambda: self._set_ctx_picker("recall")),
+        ]
+        for idx, (title_t, desc_t, fn) in enumerate(cards):
+            cell = tk.Frame(grid, bg=p["surface_alt"], padx=9, pady=6, cursor="hand2")
+            cell.grid(row=idx // 2, column=idx % 2, sticky="ew", padx=(0 if idx % 2 == 0 else 6, 0), pady=(0, 6))
+            lt = tk.Label(cell, text=title_t, bg=p["surface_alt"], fg=p["ink"], anchor="w", font=("Microsoft YaHei UI", 9, "bold"), cursor="hand2")
+            lt.pack(fill="x")
+            ld = tk.Label(cell, text=desc_t, bg=p["surface_alt"], fg=p["muted"], anchor="w", font=("Microsoft YaHei UI", 8), cursor="hand2")
+            ld.pack(fill="x")
+            for w_item in (cell, lt, ld):
+                w_item.bind("<Button-1>", lambda _e, cb=fn: cb())
+        grid.columnconfigure(0, weight=1)
+        grid.columnconfigure(1, weight=1)
+
+    def _set_ctx_picker(self, mode: str | None) -> None:
+        self._ctx_picker_mode = mode
+        if mode == "save" and not self._ctx_save_project:
+            mdir, _ = self._get_memory_dirs()
+            projs = list_memory_projects(mdir)
+            self._ctx_save_project = projs[0][0] if projs else (self.selected_project_id or "global")
+            self._ctx_save_target_id = ""
+        self._apply_native_styles()
+        self._render_popup(force=True)
+
+    def _make_scrollable_picker_box(self, parent: tk.Frame, *, height: int = 230) -> tk.Frame:
+        p = self.palette
+        wrap = tk.Frame(parent, bg=p["bg"], highlightthickness=1, highlightbackground=p["border"])
+        wrap.pack(fill="both", expand=True, pady=(4, 6))
+        canvas = tk.Canvas(wrap, bg=p["bg"], width=470, height=height, highlightthickness=0)
+        vscroll = tk.Scrollbar(wrap, orient="vertical", command=canvas.yview)
+        inner = tk.Frame(canvas, bg=p["bg"], padx=6, pady=6)
+        win_id = canvas.create_window((0, 0), window=inner, anchor="nw")
+        canvas.configure(yscrollcommand=vscroll.set)
+        canvas.pack(side="left", fill="both", expand=True)
+        vscroll.pack(side="right", fill="y")
+        inner.bind("<Configure>", lambda _e: canvas.configure(scrollregion=canvas.bbox("all")))
+        canvas.bind("<Configure>", lambda e: canvas.itemconfigure(win_id, width=e.width))
+        canvas.bind("<Enter>", lambda _e: self.popup.bind_all("<MouseWheel>", lambda ev: canvas.yview_scroll(int(-1 * (ev.delta / 120)), "units")))
+        canvas.bind("<Leave>", lambda _e: self.popup.unbind_all("<MouseWheel>"))
+        return inner
+
+    def _render_context_picker(self, parent: tk.Frame, cm: dict[str, Any]) -> None:
+        p = self.palette
+        mdir, cdir = self._get_memory_dirs()
+        conn_name = str(self.cfg.get("connectorName", "Gemini Bridge"))
+        mode = self._ctx_picker_mode
+        projs = list_memory_projects(mdir)
+        all_mems = list_memories(mdir, limit=200)
+
+        if mode == "resume":
+            tabs = tk.Frame(parent, bg=p["surface"])
+            tabs.pack(fill="x", pady=(0, 6))
+            ckpts = list_checkpoints(cdir)
+            for sid, slbl in (("checkpoints", f"📦 检查点快照 ({len(ckpts)})"), ("projects", f"📂 项目记忆库 ({len(projs)})")):
+                active = self._ctx_resume_sub == sid
+                self._make_btn(
+                    tabs,
+                    slbl,
+                    lambda s=sid: (setattr(self, "_ctx_resume_sub", s), self._render_popup(force=True)),
+                    tone="primary" if active else "ghost",
+                    padx=9,
+                    pady=3,
+                    font_size=8,
+                    bold=active,
+                ).pack(side="left", padx=(0, 5))
+
+            inner = self._make_scrollable_picker_box(parent, height=250)
+            if self._ctx_resume_sub == "projects":
+                if not projs:
+                    tk.Label(inner, text="暂无项目记忆库", bg=p["bg"], fg=p["muted"], pady=20, font=("Microsoft YaHei UI", 9)).pack()
+                    return
+                for pname, cnt in projs[:20]:
+                    row = tk.Frame(inner, bg=p["surface"], padx=8, pady=6, highlightthickness=1, highlightbackground=p["border"])
+                    row.pack(fill="x", pady=(0, 5))
+                    tk.Label(row, text=f"📂 {pname}（{cnt} 条）", bg=p["surface"], fg=p["ink"], font=("Microsoft YaHei UI", 9, "bold")).pack(side="left")
+
+                    def _do_proj(pn=pname, new_chat=True):
+                        in_p = [m for m in all_mems if m.project_display == pn]
+                        pins = [m for m in in_p if m.kind == "pin"]
+                        extras = [m for m in in_p if m.kind != "pin"][:3]
+                        chosen = (pins[:8] + extras)[:10] if pins else in_p[:8]
+                        if new_chat:
+                            self._ctx_baseline_seq = max(self._ctx_baseline_seq, int(cm["maxSeq"] or 0), 1)
+                        self._ctx_picker_mode = None
+                        self._paste_text_action(build_memories_injection_prompt(conn_name, chosen), f"接取·{pn[:12]}", new_chat=new_chat)
+
+                    self._make_btn(row, "🚀 新对话接取", lambda fn=_do_proj: fn(new_chat=True), tone="primary", padx=8, pady=2, font_size=8, bold=True).pack(side="right")
+                    self._make_btn(row, "⚡ 当前接取", lambda fn=_do_proj: fn(new_chat=False), tone="ok", padx=8, pady=2, font_size=8, bold=True).pack(side="right", padx=(0, 4))
+            else:
+                if not ckpts:
+                    tk.Label(inner, text="暂无检查点快照（可先点 /compact 生成）", bg=p["bg"], fg=p["muted"], pady=20, font=("Microsoft YaHei UI", 9)).pack()
+                    return
+                for ck in ckpts[:25]:
+                    card = tk.Frame(inner, bg=p["surface"], padx=8, pady=6, highlightthickness=1, highlightbackground=p["border"])
+                    card.pack(fill="x", pady=(0, 5))
+                    top = tk.Frame(card, bg=p["surface"])
+                    top.pack(fill="x")
+                    tk.Label(top, text=f"{'🤖 自动' if ck.auto else '📦 手动'} · {ck.created_at[:16]}", bg=p["surface"], fg=p["accent"], font=("Microsoft YaHei UI", 8, "bold")).pack(side="left")
+
+                    def _do_ck(c=ck, new_chat=True):
+                        if new_chat:
+                            self._ctx_baseline_seq = max(self._ctx_baseline_seq, int(cm["maxSeq"] or 0), 1)
+                        self._ctx_picker_mode = None
+                        self._paste_text_action(build_checkpoint_injection_prompt(conn_name, c), f"快照·{c.display_title[:12]}", new_chat=new_chat)
+
+                    self._make_btn(top, "🚀 新对话接取", lambda fn=_do_ck: fn(new_chat=True), tone="primary", padx=7, pady=1, font_size=8, bold=True).pack(side="right")
+                    self._make_btn(top, "⚡ 当前接取", lambda fn=_do_ck: fn(new_chat=False), tone="ok", padx=7, pady=1, font_size=8, bold=True).pack(side="right", padx=(0, 4))
+                    tk.Label(card, text=ck.display_title, bg=p["surface"], fg=p["ink"], anchor="w", wraplength=425, font=("Microsoft YaHei UI", 9, "bold")).pack(fill="x", pady=(3, 0))
+            return
+
+        if mode == "save":
+            # 1. 目标项目记忆库快捷选择 + 输入框
+            proj_bar = tk.Frame(parent, bg=p["surface"])
+            proj_bar.pack(fill="x", pady=(0, 5))
+            names = [pn for pn, _ in projs[:6]]
+            if "global" not in names:
+                names.append("global")
+            for pn in names:
+                active = self._ctx_save_project == pn
+                self._make_btn(
+                    proj_bar,
+                    pn[:14],
+                    lambda x=pn: (setattr(self, "_ctx_save_project", x), setattr(self, "_ctx_save_target_id", ""), self._render_popup(force=True)),
+                    tone="primary" if active else "ghost",
+                    padx=7,
+                    pady=2,
+                    font_size=8,
+                    bold=active,
+                ).pack(side="left", padx=(0, 4))
+
+            proj_var = tk.StringVar(value=self._ctx_save_project or "global")
+            ent_row = tk.Frame(parent, bg=p["surface"])
+            ent_row.pack(fill="x", pady=(0, 5))
+            tk.Label(ent_row, text="目标库：", bg=p["surface"], fg=p["muted"], font=("Microsoft YaHei UI", 8)).pack(side="left")
+            ent = tk.Entry(
+                ent_row,
+                textvariable=proj_var,
+                bg=p["input_bg"],
+                fg=p["ink"],
+                insertbackground=p["ink"],
+                relief="flat",
+                highlightthickness=1,
+                highlightbackground=p["border"],
+                font=("Microsoft YaHei UI", 9),
+            )
+            ent.pack(side="left", fill="x", expand=True, ipady=3)
+            proj_var.trace_add("write", lambda *_a: setattr(self, "_ctx_save_project", proj_var.get()))
+
+            # 2. 类型选择
+            kind_row = tk.Frame(parent, bg=p["surface"])
+            kind_row.pack(fill="x", pady=(0, 4))
+            for kv, kl in (("auto", "✨ 智能分类"), ("pin", "📌 置顶"), ("pitfall", "⚠ 避坑"), ("asset", "🎨 资产"), ("fact", "📝 事实")):
+                active = self._ctx_save_kind == kv
+                self._make_btn(
+                    kind_row,
+                    kl,
+                    lambda x=kv: (setattr(self, "_ctx_save_kind", x), self._render_popup(force=True)),
+                    tone="primary" if active else "ghost",
+                    padx=7,
+                    pady=2,
+                    font_size=8,
+                    bold=active,
+                ).pack(side="left", padx=(0, 4))
+
+            # 3. 选择新建或追加到已有记忆
+            target_proj = (self._ctx_save_project or "global").strip() or "global"
+            proj_mems = [m for m in all_mems if m.project_display == target_proj]
+            inner = self._make_scrollable_picker_box(parent, height=170)
+
+            new_bg = p["accent_soft"] if not self._ctx_save_target_id else p["surface"]
+            new_card = tk.Frame(inner, bg=new_bg, padx=8, pady=6, cursor="hand2", highlightthickness=1, highlightbackground=p["border"])
+            new_card.pack(fill="x", pady=(0, 5))
+            nl = tk.Label(new_card, text=f"➕ 在「{target_proj}」库中新建一条记忆", bg=new_bg, fg=p["ink"], anchor="w", font=("Microsoft YaHei UI", 9, "bold"), cursor="hand2")
+            nl.pack(fill="x")
+            for ww in (new_card, nl):
+                ww.bind("<Button-1>", lambda _e: (setattr(self, "_ctx_save_target_id", ""), self._render_popup(force=True)))
+
+            for rec in proj_mems[:15]:
+                picked = self._ctx_save_target_id == rec.id
+                bg = p["accent_soft"] if picked else p["surface"]
+                rc = tk.Frame(inner, bg=bg, padx=8, pady=5, cursor="hand2", highlightthickness=1, highlightbackground=p["border"])
+                rc.pack(fill="x", pady=(0, 4))
+                rl = tk.Label(rc, text=f"✏ 更新：{rec.kind_label} {rec.title}", bg=bg, fg=p["ink"], anchor="w", wraplength=425, font=("Microsoft YaHei UI", 8, "bold" if picked else "normal"), cursor="hand2")
+                rl.pack(fill="x")
+                for ww in (rc, rl):
+                    ww.bind("<Button-1>", lambda _e, mid=rec.id: (setattr(self, "_ctx_save_target_id", mid), self._render_popup(force=True)))
+
+            target_rec = next((m for m in all_mems if m.id == self._ctx_save_target_id), None)
+
+            def _submit_save_prompt() -> None:
+                ps = (self._ctx_save_project or "global").strip() or "global"
+                kind_hint = (
+                    "按内容自动选择合适的 kind（置顶规则 pin / 参考图与路径 asset / 踩坑 pitfall / 阶段事实 fact）"
+                    if self._ctx_save_kind == "auto"
+                    else f'kind="{self._ctx_save_kind}"'
+                )
+                prefix = mention_prefix(conn_name)
+                if target_rec is not None:
+                    prompt = (
+                        f'{prefix}请提炼当前对话的新结论并融合原记忆，调用 machine_memory_save(memory_id="{target_rec.id}", '
+                        f'project_scope="{ps}", {kind_hint}) 更新已有记忆「{target_rec.title}」（保留原有有效信息，补充最新规则/路径/避坑）。'
+                    )
+                else:
+                    prompt = (
+                        f'{prefix}请提炼当前对话的核心结论、关键文件路径（填入 refs）或避坑经验，调用 '
+                        f'machine_memory_save(project_scope="{ps}", {kind_hint}) 永久存入「{ps}」项目记忆库。'
+                    )
+                self._ctx_picker_mode = None
+                self._paste_text_action(prompt, f"存入·{ps[:12]}")
+
+            btn_txt = f"⚡ 填入指令：更新「{target_rec.title[:16]}」" if target_rec else f"⚡ 填入指令：存入「{target_proj}」记忆库"
+            self._make_btn(parent, btn_txt, _submit_save_prompt, tone="primary", padx=10, pady=6, font_size=9, bold=True).pack(fill="x")
+            return
+
+        if mode == "recall":
+            proj_bar = tk.Frame(parent, bg=p["surface"])
+            proj_bar.pack(fill="x", pady=(0, 5))
+            all_active = self._ctx_recall_project == "all"
+            self._make_btn(
+                proj_bar,
+                f"全部 ({len(all_mems)})",
+                lambda: (setattr(self, "_ctx_recall_project", "all"), self._render_popup(force=True)),
+                tone="primary" if all_active else "ghost",
+                padx=7,
+                pady=2,
+                font_size=8,
+                bold=all_active,
+            ).pack(side="left", padx=(0, 4))
+            for pn, cnt in projs[:5]:
+                active = self._ctx_recall_project == pn
+                self._make_btn(
+                    proj_bar,
+                    f"{pn[:12]}({cnt})",
+                    lambda x=pn: (setattr(self, "_ctx_recall_project", x), self._render_popup(force=True)),
+                    tone="primary" if active else "ghost",
+                    padx=7,
+                    pady=2,
+                    font_size=8,
+                    bold=active,
+                ).pack(side="left", padx=(0, 4))
+
+            if self._ctx_recall_project != "all":
+                chosen_p = self._ctx_recall_project
+                prow = tk.Frame(parent, bg=p["surface"])
+                prow.pack(fill="x", pady=(0, 5))
+
+                def _inject_pack_cur() -> None:
+                    in_p = [m for m in all_mems if m.project_display == chosen_p]
+                    pins = [m for m in in_p if m.kind == "pin"]
+                    chosen = pins[:10] if pins else in_p[:8]
+                    self._ctx_picker_mode = None
+                    self._paste_text_action(build_memories_injection_prompt(conn_name, chosen), f"注入·{chosen_p[:12]}")
+
+                def _recall_tool_proj() -> None:
+                    prefix = mention_prefix(conn_name)
+                    prompt = (
+                        f'{prefix}请调用 machine_memory_recall(project_scope="{chosen_p}", include_pins=True) '
+                        f'检索「{chosen_p}」记忆库的全部置顶规则、参考图与避坑记忆；如有返回参考图路径请顺手用 machine_read_image 复看确认。'
+                    )
+                    self._ctx_picker_mode = None
+                    self._paste_text_action(prompt, f"拉取·{chosen_p[:12]}")
+
+                self._make_btn(prow, f"⚡ 直接注入「{chosen_p[:10]}」置顶包", _inject_pack_cur, tone="ok", padx=8, pady=3, font_size=8, bold=True).pack(side="left", fill="x", expand=True, padx=(0, 5))
+                self._make_btn(prow, f"🔍 让 AI 拉取整库", _recall_tool_proj, tone="primary", padx=8, pady=3, font_size=8, bold=True).pack(side="right")
+
+            filtered = [m for m in all_mems if self._ctx_recall_project == "all" or m.project_display == self._ctx_recall_project]
+            inner = self._make_scrollable_picker_box(parent, height=220)
+            if not filtered:
+                tk.Label(inner, text="暂无记忆条目", bg=p["bg"], fg=p["muted"], pady=20, font=("Microsoft YaHei UI", 9)).pack()
+                return
+            for rec in filtered[:25]:
+                card = tk.Frame(inner, bg=p["surface"], padx=8, pady=5, highlightthickness=1, highlightbackground=p["border"])
+                card.pack(fill="x", pady=(0, 5))
+                top = tk.Frame(card, bg=p["surface"])
+                top.pack(fill="x")
+                tk.Label(top, text=f"{rec.kind_label} · {rec.project_display[:14]}", bg=p["surface"], fg=p.get(rec.kind_tone, p["muted"]), font=("Microsoft YaHei UI", 8, "bold")).pack(side="left")
+
+                def _ai_read_one(r=rec) -> None:
+                    prefix = mention_prefix(conn_name)
+                    prompt = f'{prefix}请调用 machine_memory_recall(project_scope="{r.project_display}", query="{r.title}") 读取记忆「{r.title}」；若包含关联参考图请顺手用 machine_read_image 复看。'
+                    self._ctx_picker_mode = None
+                    self._paste_text_action(prompt, f"拉取·{r.title[:12]}")
+
+                self._make_btn(top, "🔍 AI读", _ai_read_one, padx=6, pady=1, font_size=8).pack(side="right")
+                self._make_btn(
+                    top,
+                    "🚀 新对话",
+                    lambda r=rec: (setattr(self, "_ctx_picker_mode", None), self._paste_text_action(build_memories_injection_prompt(conn_name, [r]), f"注入·{r.title[:12]}", new_chat=True)),
+                    tone="primary",
+                    padx=6,
+                    pady=1,
+                    font_size=8,
+                    bold=True,
+                ).pack(side="right", padx=(0, 3))
+                self._make_btn(
+                    top,
+                    "⚡ 注入",
+                    lambda r=rec: (setattr(self, "_ctx_picker_mode", None), self._paste_text_action(build_memories_injection_prompt(conn_name, [r]), f"注入·{r.title[:12]}", new_chat=False)),
+                    tone="ok",
+                    padx=6,
+                    pady=1,
+                    font_size=8,
+                    bold=True,
+                ).pack(side="right", padx=(0, 3))
+                tk.Label(card, text=rec.title, bg=p["surface"], fg=p["ink"], anchor="w", wraplength=425, font=("Microsoft YaHei UI", 9, "bold")).pack(fill="x", pady=(2, 0))
+
+    def _render_records_drawer(self, parent: tk.Frame) -> None:
+        p = self.palette
+        tok_est = summarize_tokens(self.activities)
+        self._render_drawer_header(parent, "最近本机工具记录", f"近期工具估算 {tok_est} tok")
+
+        active_calls = (self.dashboard or {}).get("activeCalls") or []
+        if active_calls:
+            for call in active_calls[:2]:
+                row = tk.Frame(parent, bg=p["accent_soft"], padx=8, pady=6)
+                row.pack(fill="x", pady=(0, 6))
+                cid = str(call.get("id") or "")
+                tk.Label(
+                    row,
+                    text=f"● 执行中：{call.get('action', '')} — {str(call.get('summary') or '')[:38]}",
+                    bg=p["accent_soft"],
+                    fg=p["accent"],
+                    anchor="w",
+                    font=("Microsoft YaHei UI", 9, "bold"),
+                ).pack(side="left", fill="x", expand=True)
+                self._make_btn(row, "中止", lambda x=cid: self._stop_call(x), tone="danger", padx=8, pady=2).pack(side="right")
+
+        if not self.activities:
+            tk.Label(
+                parent,
+                text="暂无本机工具调用记录（在 Gemini 桌面端发一句 @Gemini Bridge 即可触发）",
+                bg=p["surface_alt"],
+                fg=p["muted"],
+                padx=10,
+                pady=12,
+                wraplength=self.POPUP_WIDTH - 48,
+                font=("Microsoft YaHei UI", 9),
+            ).pack(fill="x", pady=(0, 8))
+        else:
+            for item in self.activities[:8]:
+                row = tk.Frame(parent, bg=p["surface_alt"], padx=8, pady=5)
+                row.pack(fill="x", pady=(0, 4))
+                st = str(item.get("status") or "")
+                st_color = p["ok"] if st == "succeeded" else (p["danger"] if st in ("failed", "denied") else p["muted"])
+                top_r = tk.Frame(row, bg=p["surface_alt"])
+                top_r.pack(fill="x")
+                tk.Label(
+                    top_r,
+                    text=str(item.get("action") or "tool"),
+                    bg=p["surface_alt"],
+                    fg=p["ink"],
+                    font=("Consolas", 9, "bold"),
+                ).pack(side="left")
+                tk.Label(
+                    top_r,
+                    text=st or "done",
+                    bg=p["surface_alt"],
+                    fg=st_color,
+                    font=("Microsoft YaHei UI", 8),
+                ).pack(side="right")
+                summary = str(item.get("summary") or "").replace("\n", " ")
+                if summary:
+                    tk.Label(
+                        row,
+                        text=summary[:92] + ("…" if len(summary) > 92 else ""),
+                        bg=p["surface_alt"],
+                        fg=p["muted"],
+                        anchor="w",
+                        justify="left",
+                        wraplength=self.POPUP_WIDTH - 58,
+                        font=("Microsoft YaHei UI", 8),
+                    ).pack(fill="x")
+
+        foot = tk.Frame(parent, bg=p["surface"])
+        foot.pack(fill="x", pady=(6, 0))
+        self._make_btn(foot, "刷新记录", self._trigger_poll_now, padx=10, pady=4).pack(side="left", padx=(0, 6))
+        self._make_btn(foot, "重连 Tailscale 隧道", self._refresh_tunnel, padx=10, pady=4).pack(side="left")
+
+    def _stop_call(self, call_id: str) -> None:
+        def _worker() -> None:
+            try:
+                self.client.stop_call(call_id)
+                self._schedule(lambda: (self.show_toast("已发送中止请求", "warn"), self._trigger_poll_now()))
+            except Exception as exc:
+                self._schedule(lambda: self.show_toast(f"中止失败：{exc}", "danger", 3.5))
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _refresh_tunnel(self) -> None:
+        def _worker() -> None:
+            try:
+                self.client.refresh_tunnel()
+                self._schedule(lambda: self.show_toast("Tailscale 隧道已重新连接", "ok"))
+            except Exception as exc:
+                self._schedule(lambda: self.show_toast(f"隧道重连失败：{exc}", "danger", 3.5))
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _render_permissions_drawer(self, parent: tk.Frame) -> None:
+        p = self.palette
+        self._render_drawer_header(parent, "本机权限策略", f"项目：{self.selected_project_id or '未配置'}")
+
+        # 顶部：完全自动审批模式总开关（纯本机放行，对谷歌账号零风控）
+        auto_on = bool(self.cfg.get("autoApproveAll", False))
+        auto_bg = p["ok_soft"] if auto_on else p["surface_alt"]
+        auto_card = tk.Frame(parent, bg=auto_bg, padx=9, pady=7)
+        auto_card.pack(fill="x", pady=(0, 8))
+        auto_top = tk.Frame(auto_card, bg=auto_bg)
+        auto_top.pack(fill="x")
+        title_txt = f"⚡ 完全自动审批模式（已放行 {self._auto_approved_count} 次）" if auto_on else "⚡ 完全自动审批模式"
+        tk.Label(
+            auto_top,
+            text=title_txt,
+            bg=auto_bg,
+            fg=p["ok"] if auto_on else p["ink"],
+            font=("Microsoft YaHei UI", 9, "bold"),
+        ).pack(side="left")
+        self._make_btn(
+            auto_top,
+            "关闭" if auto_on else "一键开启",
+            lambda nxt=(not auto_on): self._set_auto_approve_mode(nxt),
+            tone="danger" if auto_on else "primary",
+            padx=9,
+            pady=2,
+            font_size=8,
+            bold=True,
+        ).pack(side="right")
+        if not auto_on:
+            self._make_btn(
+                auto_top,
+                "恢复询问",
+                self._reset_policies_to_ask,
+                padx=7,
+                pady=2,
+                font_size=8,
+            ).pack(side="right", padx=(0, 5))
+        tk.Label(
+            auto_card,
+            text="开启后自动将本机策略全设为允许，并在 0.4s 内静默放行所有新到达的本机 MCP 审批（不弹窗不打断；纯本机操作，对谷歌风控零影响）。",
+            bg=auto_bg,
+            fg=p["muted"],
+            anchor="w",
+            justify="left",
+            wraplength=self.POPUP_WIDTH - 52,
+            font=("Microsoft YaHei UI", 8),
+        ).pack(fill="x", pady=(4, 0))
+
+        policies = (self.dashboard or {}).get("policies") or []
+        entry = next((x for x in policies if x.get("projectId") == self.selected_project_id), None) or (policies[0] if policies else None)
+        if not entry:
+            tk.Label(
+                parent,
+                text="未检测到已启动的 Gemini Bridge 服务或工作区项目，请先启动本机 Gemini Bridge。",
+                bg=p["surface_alt"],
+                fg=p["muted"],
+                padx=10,
+                pady=12,
+                wraplength=self.POPUP_WIDTH - 48,
+                font=("Microsoft YaHei UI", 9),
+            ).pack(fill="x")
+            return
+
+        pid = str(entry.get("projectId") or "")
+        rev = int(entry.get("revision") or 1)
+        policy_obj = dict(entry.get("policy") or {})
+        plugins_map = dict(policy_obj.get("plugins") or {})
+
+        for key, label in POLICY_LABELS:
+            row = tk.Frame(parent, bg=p["surface_alt"], padx=8, pady=5)
+            row.pack(fill="x", pady=(0, 4))
+            tk.Label(
+                row,
+                text=label,
+                bg=p["surface_alt"],
+                fg=p["ink"],
+                font=("Microsoft YaHei UI", 9),
+            ).pack(side="left")
+
+            cur_val = plugins_map.get(key.split(":", 1)[1], "ask") if key.startswith("plugin:") else policy_obj.get(key, "ask")
+            btns = tk.Frame(row, bg=p["surface_alt"])
+            btns.pack(side="right")
+            for val, txt in DECISION_CHOICES:
+                active = cur_val == val
+                tone = ("ok" if val == "allow" else ("warn" if val == "ask" else "danger")) if active else "ghost"
+                self._make_btn(
+                    btns,
+                    txt,
+                    lambda k=key, v=val, pr=pid, rv=rev, po=policy_obj: self._update_policy_field(pr, rv, po, k, v),
+                    tone=tone,
+                    padx=7,
+                    pady=2,
+                    font_size=8,
+                    bold=active,
+                ).pack(side="left", padx=(3, 0))
+
+    def _set_auto_approve_mode(self, enabled: bool) -> None:
+        self.cfg["autoApproveAll"] = bool(enabled)
+        save_config(self.cfg, self.config_dir)
+        self._update_bar_visuals()
+        self._render_popup(force=True)
+        if enabled:
+            self._apply_bulk_policy("allow", toast_ok="已开启完全自动审批：所有本机 MCP 操作免确认放行")
+            self._trigger_poll_now()
+        else:
+            self.show_toast("已关闭完全自动审批模式", "ok")
+
+    def _reset_policies_to_ask(self) -> None:
+        self.cfg["autoApproveAll"] = False
+        save_config(self.cfg, self.config_dir)
+        self._apply_bulk_policy("ask", keep_read_allow=True, toast_ok="已恢复默认安全询问策略（只读保持允许）")
+
+    def _apply_bulk_policy(self, decision: str, *, keep_read_allow: bool = False, toast_ok: str = "策略已更新") -> None:
+        policies = list((self.dashboard or {}).get("policies") or [])
+
+        def _worker() -> None:
+            try:
+                for entry in policies:
+                    pid = str(entry.get("projectId") or "")
+                    if not pid:
+                        continue
+                    rev = int(entry.get("revision") or 1)
+                    next_policy = dict(entry.get("policy") or {})
+                    next_plugins = dict(next_policy.get("plugins") or {})
+                    for key, _label in POLICY_LABELS:
+                        val = "allow" if (keep_read_allow and key == "read") else decision
+                        if key.startswith("plugin:"):
+                            next_plugins[key.split(":", 1)[1]] = val
+                        else:
+                            next_policy[key] = val
+                    next_policy["plugins"] = next_plugins
+                    self.client.save_policy(pid, next_policy, rev)
+                self._schedule(lambda: (self.show_toast(toast_ok, "ok"), self._trigger_poll_now()))
+            except Exception as exc:
+                err_msg = str(exc)
+                self._schedule(lambda m=err_msg: self.show_toast(f"批量更新策略失败：{m}", "danger", 3.5))
+
+        if policies:
+            threading.Thread(target=_worker, daemon=True).start()
+        else:
+            self.show_toast(toast_ok, "ok")
+
+    def _update_policy_field(self, project_id: str, revision: int, base_policy: dict[str, Any], key: str, value: str) -> None:
+        next_policy = dict(base_policy)
+        next_plugins = dict(next_policy.get("plugins") or {})
+        if key.startswith("plugin:"):
+            next_plugins[key.split(":", 1)[1]] = value
+            next_policy["plugins"] = next_plugins
+        else:
+            next_policy[key] = value
+
+        def _worker() -> None:
+            try:
+                self.client.save_policy(project_id, next_policy, revision)
+                self._schedule(lambda: (self.show_toast("权限已实时生效", "ok"), self._trigger_poll_now()))
+            except Exception as exc:
+                self._schedule(lambda: self.show_toast(f"保存权限失败：{exc}", "danger", 3.5))
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _get_memory_dirs(self) -> tuple[str, str]:
+        mi = (self.dashboard or {}).get("memoryInfo") or {}
+        mdir = str(mi.get("memoryDir") or "")
+        cdir = str(mi.get("checkpointDir") or "")
+        if not mdir:
+            mdir = str(os.path.join(os.path.expanduser("~"), ".gemini", "bridge_memory"))
+        if not cdir:
+            cdir = str(os.path.join(os.path.expanduser("~"), ".gemini", "bridge_checkpoints"))
+        return mdir, cdir
+
+    def open_memory_studio(self) -> None:
+        """打开独立大窗口「可视化记忆管理台」（支持多选打包注入、全文编辑、新建与删除）。"""
+        if self.active_drawer == "memory":
+            self.active_drawer = None
+            self._last_popup_sig = "none"
+            self.popup.withdraw()
+            self._apply_native_styles()
+            self._update_bar_visuals()
+
+        if self._memory_studio is not None:
+            try:
+                if self._memory_studio.win.winfo_exists():
+                    self._memory_studio.bring_to_front()
+                    return
+            except Exception:
+                self._memory_studio = None
+
+        def _copy_only(text: str, label: str) -> None:
+            from .win32_dock import set_clipboard_text
+
+            ok = set_clipboard_text(text)
+            self.show_toast(f"{label}：已复制到剪贴板" if ok else "复制失败", "ok" if ok else "danger")
+
+        def _on_studio_close() -> None:
+            self._memory_studio = None
+
+        self._memory_studio = MemoryStudioWindow(
+            self.root,
+            palette=self.palette,
+            get_dirs=self._get_memory_dirs,
+            get_connector_name=lambda: str(self.cfg.get("connectorName", "Gemini Bridge")),
+            on_inject=lambda text, label, new_chat: self._paste_text_action(text, label, new_chat=new_chat),
+            on_copy_only=_copy_only,
+            on_open_dir=self._open_memory_dir,
+            on_mutated=self._trigger_poll_now,
+            on_close=_on_studio_close,
+        )
+
+    def _render_memory_drawer(self, parent: tk.Frame) -> None:
+        p = self.palette
+        mi = (self.dashboard or {}).get("memoryInfo") or {}
+        enabled = bool(mi.get("enabled", True))
+        mdir, cdir = self._get_memory_dirs()
+
+        # 顶栏：标题 + 大窗口管理台 + 打开目录 + 关闭
+        head = tk.Frame(parent, bg=p["surface"])
+        head.pack(fill="x", pady=(0, 8))
+        tk.Label(
+            head,
+            text="🧠 选择记忆一键注入",
+            bg=p["surface"],
+            fg=p["ink"],
+            font=("Microsoft YaHei UI", 10, "bold"),
+        ).pack(side="left")
+        self._make_btn(head, "✕", lambda: self.toggle_drawer("memory"), padx=6, pady=1).pack(side="right")
+        self._make_btn(head, "📂 目录", lambda: self._open_memory_dir("memory"), padx=7, pady=2, font_size=8).pack(side="right", padx=(0, 4))
+        self._make_btn(head, "🗖 管理台", self.open_memory_studio, tone="primary", padx=8, pady=2, font_size=8, bold=True).pack(side="right", padx=(0, 4))
+
+        # 搜索框 + 3 个快速视图页签
+        bar = tk.Frame(parent, bg=p["surface"])
+        bar.pack(fill="x", pady=(0, 6))
+        search_var = tk.StringVar(value=self._mem_drawer_search)
+        ent = tk.Entry(
+            bar,
+            textvariable=search_var,
+            bg=p["input_bg"],
+            fg=p["ink"],
+            insertbackground=p["ink"],
+            relief="flat",
+            highlightthickness=1,
+            highlightbackground=p["border"],
+            highlightcolor=p["accent"],
+            font=("Microsoft YaHei UI", 9),
+        )
+        ent.pack(side="left", fill="x", expand=True, ipady=3, padx=(0, 6))
+
+        def _on_search(*_args) -> None:
+            self._mem_drawer_search = search_var.get()
+            self._populate_memory_drawer_list(mdir, cdir)
+
+        search_var.trace_add("write", _on_search)
+
+        self._mem_drawer_tab_btns = {}
+        for tid, lbl in (("memories", "📌 记忆"), ("checkpoints", "📦 快照"), ("projects", "📂 项目包")):
+            b = self._make_btn(bar, lbl, lambda t=tid: self._switch_memory_drawer_tab(t, mdir, cdir), padx=7, pady=3, font_size=8)
+            b.pack(side="left", padx=(0, 3))
+            self._mem_drawer_tab_btns[tid] = b
+
+        # 可视化可滚动卡片列表
+        list_wrap = tk.Frame(parent, bg=p["bg"], highlightthickness=1, highlightbackground=p["border"])
+        list_wrap.pack(fill="both", expand=True, pady=(0, 7))
+        canvas = tk.Canvas(list_wrap, bg=p["bg"], width=480, height=250, highlightthickness=0)
+        vscroll = tk.Scrollbar(list_wrap, orient="vertical", command=canvas.yview)
+        inner = tk.Frame(canvas, bg=p["bg"], padx=6, pady=6)
+        win_id = canvas.create_window((0, 0), window=inner, anchor="nw")
+        canvas.configure(yscrollcommand=vscroll.set)
+        canvas.pack(side="left", fill="both", expand=True)
+        vscroll.pack(side="right", fill="y")
+
+        inner.bind("<Configure>", lambda _e: canvas.configure(scrollregion=canvas.bbox("all")))
+        canvas.bind("<Configure>", lambda e: canvas.itemconfigure(win_id, width=e.width))
+
+        def _on_wheel(ev) -> None:
+            try:
+                canvas.yview_scroll(int(-1 * (ev.delta / 120)), "units")
+            except Exception:
+                pass
+
+        canvas.bind("<Enter>", lambda _e: self.popup.bind_all("<MouseWheel>", _on_wheel))
+        canvas.bind("<Leave>", lambda _e: self.popup.unbind_all("<MouseWheel>"))
+
+        self._mem_drawer_canvas = canvas
+        self._mem_drawer_list_frame = inner
+        self._populate_memory_drawer_list(mdir, cdir)
+
+        # 底部精简工具条（防失忆开关 / 改目录 / /compact）
+        foot = tk.Frame(parent, bg=p["surface_alt"], padx=8, pady=5)
+        foot.pack(fill="x")
+        tk.Label(
+            foot,
+            text=f"防失忆：{'开' if enabled else '关'}",
+            bg=p["surface_alt"],
+            fg=p["ok"] if enabled else p["muted"],
+            font=("Microsoft YaHei UI", 8, "bold"),
+        ).pack(side="left")
+        self._make_btn(
+            foot,
+            "关闭" if enabled else "开启",
+            lambda nxt=(not enabled): self._toggle_auto_memory(nxt),
+            padx=6,
+            pady=1,
+            font_size=8,
+        ).pack(side="left", padx=(4, 8))
+        self._make_btn(foot, "更改位置", self._pick_and_set_memory_dir, padx=6, pady=1, font_size=8).pack(side="left")
+
+        name = self.cfg.get("connectorName", "Gemini Bridge")
+        self._make_btn(
+            foot,
+            "📦 /compact 存档",
+            lambda: self._paste_text_action(build_compact_prompt(name), "/compact 存档"),
+            padx=8,
+            pady=2,
+            font_size=8,
+        ).pack(side="right")
+
+    def _switch_memory_drawer_tab(self, tab_id: str, mdir: str, cdir: str) -> None:
+        self._mem_drawer_tab = tab_id
+        self._populate_memory_drawer_list(mdir, cdir)
+
+    def _populate_memory_drawer_list(self, mdir: str, cdir: str) -> None:
+        frame = self._mem_drawer_list_frame
+        if frame is None:
+            return
+        try:
+            if not frame.winfo_exists():
+                return
+        except Exception:
+            return
+        p = self.palette
+        for tid, b in self._mem_drawer_tab_btns.items():
+            active = tid == self._mem_drawer_tab
+            bg = p["accent_soft"] if active else p["btn_bg"]
+            fg = p["accent"] if active else p["ink"]
+            b._gb_base_bg = bg  # type: ignore[attr-defined]
+            b.configure(bg=bg, fg=fg, font=("Microsoft YaHei UI", 8, "bold" if active else "normal"))
+
+        for ch in frame.winfo_children():
+            ch.destroy()
+
+        conn_name = str(self.cfg.get("connectorName", "Gemini Bridge"))
+        q = self._mem_drawer_search.strip()
+
+        if self._mem_drawer_tab == "checkpoints":
+            ckpts = list_checkpoints(cdir, query=q)[:30]
+            if not ckpts:
+                tk.Label(frame, text="暂无匹配的检查点快照", bg=p["bg"], fg=p["muted"], pady=20, font=("Microsoft YaHei UI", 9)).pack()
+                return
+            for ck in ckpts:
+                self._build_quick_ckpt_card(frame, ck, conn_name)
+        elif self._mem_drawer_tab == "projects":
+            projs = list_memory_projects(mdir)
+            if q:
+                projs = [(pn, cnt) for pn, cnt in projs if q.casefold() in pn.casefold()]
+            if not projs:
+                tk.Label(frame, text="暂无项目记忆分组", bg=p["bg"], fg=p["muted"], pady=20, font=("Microsoft YaHei UI", 9)).pack()
+                return
+            for pname, cnt in projs[:20]:
+                self._build_quick_project_card(frame, mdir, pname, cnt, conn_name)
+        else:
+            mems = list_memories(mdir, query=q, limit=40)
+            if not mems:
+                tk.Label(frame, text="没有匹配的记忆（点右上角「🗖 管理台」可新建）", bg=p["bg"], fg=p["muted"], pady=20, font=("Microsoft YaHei UI", 9)).pack()
+                return
+            for rec in mems:
+                self._build_quick_memory_card(frame, rec, conn_name)
+
+        if self._mem_drawer_canvas is not None:
+            try:
+                self._mem_drawer_canvas.yview_moveto(0.0)
+            except Exception:
+                pass
+
+    def _build_quick_memory_card(self, parent: tk.Frame, rec: MemoryRecord, conn_name: str) -> None:
+        p = self.palette
+        card = tk.Frame(parent, bg=p["surface"], padx=8, pady=6, highlightthickness=1, highlightbackground=p["border"])
+        card.pack(fill="x", pady=(0, 5))
+
+        top = tk.Frame(card, bg=p["surface"])
+        top.pack(fill="x")
+        badge_fg = p.get(rec.kind_tone, p["muted"])
+        tk.Label(top, text=rec.kind_label, bg=p["surface"], fg=badge_fg, font=("Microsoft YaHei UI", 8, "bold")).pack(side="left")
+        tk.Label(top, text=rec.project_display[:18], bg=p["surface"], fg=p["muted"], font=("Microsoft YaHei UI", 8)).pack(side="left", padx=(6, 0))
+
+        self._make_btn(
+            top,
+            "🚀 新对话",
+            lambda r=rec: self._paste_text_action(build_memories_injection_prompt(conn_name, [r]), f"注入·{r.title[:12]}", new_chat=True),
+            tone="primary",
+            padx=7,
+            pady=1,
+            font_size=8,
+            bold=True,
+        ).pack(side="right")
+        self._make_btn(
+            top,
+            "⚡ 注入",
+            lambda r=rec: self._paste_text_action(build_memories_injection_prompt(conn_name, [r]), f"注入·{r.title[:12]}", new_chat=False),
+            tone="ok",
+            padx=7,
+            pady=1,
+            font_size=8,
+            bold=True,
+        ).pack(side="right", padx=(0, 4))
+
+        tk.Label(
+            card,
+            text=rec.title,
+            bg=p["surface"],
+            fg=p["ink"],
+            anchor="w",
+            justify="left",
+            wraplength=435,
+            font=("Microsoft YaHei UI", 9, "bold"),
+        ).pack(fill="x", pady=(3, 1))
+        tk.Label(
+            card,
+            text=rec.snippet,
+            bg=p["surface"],
+            fg=p["muted"],
+            anchor="w",
+            justify="left",
+            wraplength=435,
+            font=("Microsoft YaHei UI", 8),
+        ).pack(fill="x")
+
+    def _build_quick_ckpt_card(self, parent: tk.Frame, ck: CheckpointRecord, conn_name: str) -> None:
+        p = self.palette
+        card = tk.Frame(parent, bg=p["surface"], padx=8, pady=6, highlightthickness=1, highlightbackground=p["border"])
+        card.pack(fill="x", pady=(0, 5))
+
+        top = tk.Frame(card, bg=p["surface"])
+        top.pack(fill="x")
+        tag = "🤖 自动快照" if ck.auto else "📦 检查点"
+        tk.Label(top, text=f"{tag} · {ck.created_at[:16]}", bg=p["surface"], fg=p["accent"], font=("Microsoft YaHei UI", 8, "bold")).pack(side="left")
+
+        self._make_btn(
+            top,
+            "🚀 新对话",
+            lambda c=ck: self._paste_text_action(build_checkpoint_injection_prompt(conn_name, c), f"快照·{c.display_title[:12]}", new_chat=True),
+            tone="primary",
+            padx=7,
+            pady=1,
+            font_size=8,
+            bold=True,
+        ).pack(side="right")
+        self._make_btn(
+            top,
+            "⚡ 注入",
+            lambda c=ck: self._paste_text_action(build_checkpoint_injection_prompt(conn_name, c), f"快照·{c.display_title[:12]}", new_chat=False),
+            tone="ok",
+            padx=7,
+            pady=1,
+            font_size=8,
+            bold=True,
+        ).pack(side="right", padx=(0, 4))
+
+        tk.Label(
+            card,
+            text=ck.display_title,
+            bg=p["surface"],
+            fg=p["ink"],
+            anchor="w",
+            justify="left",
+            wraplength=435,
+            font=("Microsoft YaHei UI", 9, "bold"),
+        ).pack(fill="x", pady=(3, 1))
+        if ck.preview:
+            tk.Label(
+                card,
+                text=" ".join(ck.preview.split())[:88],
+                bg=p["surface"],
+                fg=p["muted"],
+                anchor="w",
+                justify="left",
+                wraplength=435,
+                font=("Microsoft YaHei UI", 8),
+            ).pack(fill="x")
+
+    def _build_quick_project_card(self, parent: tk.Frame, mdir: str, project_name: str, count: int, conn_name: str) -> None:
+        p = self.palette
+        card = tk.Frame(parent, bg=p["surface"], padx=9, pady=7, highlightthickness=1, highlightbackground=p["border"])
+        card.pack(fill="x", pady=(0, 5))
+
+        def _inject_pack(new_chat: bool) -> None:
+            items = list_memories(mdir, project=project_name, kind="pin")
+            if not items:
+                items = list_memories(mdir, project=project_name)[:8]
+            else:
+                # 附带最新 3 条避坑/资产
+                extras = [m for m in list_memories(mdir, project=project_name) if m.kind != "pin"][:3]
+                items = (items[:8] + extras)[:10]
+            prompt = build_memories_injection_prompt(conn_name, items)
+            self._paste_text_action(prompt, f"项目包·{project_name[:12]}", new_chat=new_chat)
+
+        tk.Label(
+            card,
+            text=f"📂 {project_name}",
+            bg=p["surface"],
+            fg=p["ink"],
+            font=("Microsoft YaHei UI", 9, "bold"),
+        ).pack(side="left")
+        tk.Label(
+            card,
+            text=f"共 {count} 条记忆",
+            bg=p["surface"],
+            fg=p["muted"],
+            font=("Microsoft YaHei UI", 8),
+        ).pack(side="left", padx=(8, 0))
+
+        self._make_btn(card, "🚀 新对话注入包", lambda: _inject_pack(True), tone="primary", padx=8, pady=2, font_size=8, bold=True).pack(side="right")
+        self._make_btn(card, "⚡ 注入当前", lambda: _inject_pack(False), tone="ok", padx=8, pady=2, font_size=8, bold=True).pack(side="right", padx=(0, 5))
+
+    def _toggle_auto_memory(self, value: bool) -> None:
+        def _worker() -> None:
+            try:
+                self.client.set_preferences(autoMemoryAnchor=value)
+                self._schedule(lambda: (self.show_toast(f"自动防失忆已{'开启' if value else '关闭'}", "ok"), self._trigger_poll_now()))
+            except Exception as exc:
+                self._schedule(lambda: self.show_toast(f"切换失败：{exc}", "danger", 3.5))
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _pick_and_set_memory_dir(self) -> None:
+        def _worker() -> None:
+            try:
+                picked = self.client.pick_memory_dir()
+                if not picked.get("picked") or not picked.get("path"):
+                    return
+                res = self.client.set_preferences(customMemoryDir=str(picked["path"]))
+                migrated = int(res.get("migratedFiles") or 0)
+                self._schedule(
+                    lambda: (
+                        self.show_toast(f"已切换记忆库位置（同步 {migrated} 项数据）", "ok", 3.5),
+                        self._trigger_poll_now(),
+                    )
+                )
+            except Exception as exc:
+                self._schedule(lambda: self.show_toast(f"更改位置失败：{exc}", "danger", 4.0))
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _render_settings_drawer(self, parent: tk.Frame) -> None:
+        p = self.palette
+        self._render_drawer_header(parent, f"桌面灵动岛设置 · v{__version__}", f"通道：{self.client.transport_mode}")
+
+        # 1. 连接器名称
+        r1 = tk.Frame(parent, bg=p["surface_alt"], padx=8, pady=7)
+        r1.pack(fill="x", pady=(0, 6))
+        tk.Label(r1, text="一键贴入的连接器名称", bg=p["surface_alt"], fg=p["ink"], font=("Microsoft YaHei UI", 9, "bold")).pack(anchor="w")
+        name_row = tk.Frame(r1, bg=p["surface_alt"])
+        name_row.pack(fill="x", pady=(4, 0))
+        name_var = tk.StringVar(value=str(self.cfg.get("connectorName", "Gemini Bridge")))
+        ent = tk.Entry(
+            name_row,
+            textvariable=name_var,
+            bg=p["input_bg"],
+            fg=p["ink"],
+            insertbackground=p["ink"],
+            relief="flat",
+            highlightthickness=1,
+            highlightbackground=p["border"],
+            font=("Microsoft YaHei UI", 9),
+        )
+        ent.pack(side="left", fill="x", expand=True, ipady=3, padx=(0, 6))
+
+        def _save_name() -> None:
+            self.cfg["connectorName"] = name_var.get().strip() or "Gemini Bridge"
+            save_config(self.cfg, self.config_dir)
+            self.show_toast(f"已保存连接名：{self.cfg['connectorName']}", "ok")
+
+        self._make_btn(name_row, "保存", _save_name, tone="primary", padx=10, pady=3, font_size=9).pack(side="right")
+
+        # 2. 停靠位置与主题
+        r2 = tk.Frame(parent, bg=p["surface_alt"], padx=8, pady=7)
+        r2.pack(fill="x", pady=(0, 6))
+        pos_row = tk.Frame(r2, bg=p["surface_alt"])
+        pos_row.pack(fill="x", pady=(0, 6))
+        tk.Label(pos_row, text="停靠位置", bg=p["surface_alt"], fg=p["ink"], font=("Microsoft YaHei UI", 9)).pack(side="left")
+        for val, txt in (("floating", "全局常驻"), ("top", "贴顶"), ("bottom", "贴底")):
+            active = self.cfg.get("dockPosition") == val
+            self._make_btn(
+                pos_row,
+                txt,
+                lambda v=val: self._set_dock_mode_from_settings(v),
+                tone="primary" if active else "ghost",
+                padx=8,
+                pady=2,
+                font_size=8,
+            ).pack(side="right", padx=(4, 0))
+
+        theme_row = tk.Frame(r2, bg=p["surface_alt"])
+        theme_row.pack(fill="x")
+        tk.Label(theme_row, text="外观主题", bg=p["surface_alt"], fg=p["ink"], font=("Microsoft YaHei UI", 9)).pack(side="left")
+        for val, txt in (("dark", "深色"), ("light", "浅色"), ("auto", "跟随系统")):
+            active = self.cfg.get("theme") == val
+            self._make_btn(
+                theme_row,
+                txt,
+                lambda v=val: self._change_theme(v),
+                tone="primary" if active else "ghost",
+                padx=8,
+                pady=2,
+                font_size=8,
+            ).pack(side="right", padx=(4, 0))
+
+        # 3. 开关与提示音
+        r3 = tk.Frame(parent, bg=p["surface_alt"], padx=8, pady=7)
+        r3.pack(fill="x", pady=(0, 6))
+        toggles = [
+            ("完全自动审批模式（本机 MCP 全部免确认放行）", "autoApproveAll"),
+            ("Gemini 切走时自动隐藏灵动岛", "autoHideWhenUnfocused"),
+            ("点「⚡ 贴 @」直接聚焦并粘贴进 Gemini.exe", "pasteDirectlyIntoGemini"),
+            ("待审批时播放本机提示音", "soundEnabled"),
+        ]
+        for label, key in toggles:
+            tr = tk.Frame(r3, bg=p["surface_alt"])
+            tr.pack(fill="x", pady=2)
+            tk.Label(tr, text=label, bg=p["surface_alt"], fg=p["ink"], font=("Microsoft YaHei UI", 9)).pack(side="left")
+            cur = bool(self.cfg.get(key, key != "autoApproveAll"))
+            cmd = (lambda nxt=(not cur): self._set_auto_approve_mode(nxt)) if key == "autoApproveAll" else (lambda k=key, nxt=(not cur): self._set_cfg_and_rerender(k, nxt))
+            self._make_btn(
+                tr,
+                "已开" if cur else "已关",
+                cmd,
+                tone="ok" if cur else "ghost",
+                padx=8,
+                pady=1,
+                font_size=8,
+            ).pack(side="right")
+
+        vol_row = tk.Frame(r3, bg=p["surface_alt"])
+        vol_row.pack(fill="x", pady=(6, 0))
+        tk.Label(vol_row, text=f"提示音量 ({self.cfg.get('soundVolume', 80)}%)", bg=p["surface_alt"], fg=p["muted"], font=("Microsoft YaHei UI", 8)).pack(side="left")
+        self._make_btn(
+            vol_row,
+            "试听",
+            lambda: play_chime_async("normal", int(self.cfg.get("soundVolume", 80))),
+            padx=8,
+            pady=1,
+            font_size=8,
+        ).pack(side="right", padx=(6, 0))
+        scale = tk.Scale(
+            vol_row,
+            from_=0,
+            to=100,
+            orient="horizontal",
+            showvalue=False,
+            length=120,
+            bg=p["surface_alt"],
+            fg=p["ink"],
+            troughcolor=p["border"],
+            highlightthickness=0,
+            bd=0,
+            command=self._on_volume_change,
+        )
+        scale.set(int(self.cfg.get("soundVolume", 80)))
+        scale.pack(side="right")
+
+        foot = tk.Frame(parent, bg=p["surface"])
+        foot.pack(fill="x", pady=(4, 0))
+        tk.Label(
+            foot,
+            text=f"全局热键：{self.cfg.get('hotkeyLabel', 'Alt+Shift+G')} 一键贴 @  |  拖动左侧圆点可自由停靠",
+            bg=p["surface"],
+            fg=p["muted"],
+            font=("Microsoft YaHei UI", 8),
+        ).pack(side="left")
+        self._make_btn(foot, "退出", self.shutdown, tone="danger", padx=8, pady=2, font_size=8).pack(side="right")
+
+    def _set_dock_mode_from_settings(self, mode: str) -> None:
+        self.cfg["dockPosition"] = mode
+        if mode in ("bottom", "top"):
+            self.cfg["offsetX"] = 0
+            self.cfg["offsetY"] = 10
+            self.cfg["autoHideWhenUnfocused"] = True
+        else:
+            self.cfg["autoHideWhenUnfocused"] = False
+        save_config(self.cfg, self.config_dir)
+        self._update_bar_visuals()
+        self._render_popup(force=True)
+        self._tick_dock(force=True)
+
+    def _set_cfg_and_rerender(self, key: str, value: Any) -> None:
+        self.cfg[key] = value
+        save_config(self.cfg, self.config_dir)
+        self._update_bar_visuals()
+        self._render_popup(force=True)
+        self._tick_dock(force=True)
+
+    def _change_theme(self, theme_val: str) -> None:
+        self.cfg["theme"] = theme_val
+        save_config(self.cfg, self.config_dir)
+        self.palette = resolve_palette(theme_val)
+        self._build_bar()
+        self._update_bar_visuals()
+        self._apply_native_styles()
+        self._render_popup(force=True)
+
+    def _on_volume_change(self, val_str: str) -> None:
+        try:
+            self.cfg["soundVolume"] = max(0, min(100, int(float(val_str))))
+            save_config(self.cfg, self.config_dir)
+        except Exception:
+            pass
+
+    # --- 窗口随动吸附与定位 ---
+
+    def _reposition_popup(self) -> None:
+        if self._last_popup_sig == "none":
+            return
+        try:
+            self.popup.update_idletasks()
+            bw, bh = self._measure_bar_size()
+            is_toast_only = not self.approvals and self.active_drawer is None
+            if is_toast_only:
+                pw = max(200, int(self.popup.winfo_reqwidth()))
+            else:
+                pw = max(int(bw * 0.78), int(self.popup.winfo_reqwidth()))
+            ph = max(36, int(self.popup.winfo_reqheight()))
+            work = get_work_area()
+            if self._last_geometry is not None:
+                bx, by = self._last_geometry[2], self._last_geometry[3]
+            else:
+                bx, by = self.root.winfo_x(), self.root.winfo_y()
+            # 默认在灵动岛正上方居中弹出；若贴顶导致上方放不下则自动向下展开
+            px = bx + (bw - pw) // 2
+            py = by - ph - 8
+            if py < work.top + 8:
+                py = by + bh + 8
+            px = max(work.left + 8, min(work.right - pw - 8, px))
+            py = max(work.top + 8, min(work.bottom - ph - 8, py))
+            self.popup.geometry(f"{pw}x{ph}+{int(px)}+{int(py)}")
+            self.popup.update_idletasks()
+            move_window_fast(int(self.popup.winfo_id()), int(px), int(py))
+            apply_round_region(int(self.popup.winfo_id()), pw, ph, radius=14 if is_toast_only else 16)
+        except Exception:
+            pass
+
+    def _tick_dock(self, *, force: bool = False) -> None:
+        if self._closing or self._drag_state is not None:
+            return
+        own = self._own_hwnds()
+        fg = get_foreground_hwnd()
+        own_fg = fg in own
+        self.gemini_state = find_gemini_desktop_window(own_hwnds=own)
+
+        # Toast 到期自动收起
+        if self._toast_text and time.time() >= self._toast_until:
+            self._toast_text = ""
+            self._render_popup(force=False)
+
+        want_visible = should_island_be_visible(
+            gemini=self.gemini_state,
+            dock_position=str(self.cfg.get("dockPosition", "bottom")),
+            auto_hide_when_unfocused=bool(self.cfg.get("autoHideWhenUnfocused", True)),
+            has_pending_approval=bool(self.approvals),
+            drawer_open=self.active_drawer is not None,
+            own_is_foreground=own_fg or ((not self.gemini_state.found) and time.time() < self._startup_grace_until),
+            manually_hidden=self.manually_hidden,
+        )
+
+        if not want_visible:
+            if self.active_drawer is not None:
+                self.active_drawer = None
+                self._last_popup_sig = "none"
+                self._update_bar_visuals()
+            if self._visible:
+                self._visible = False
+                self.popup.withdraw()
+                self.root.withdraw()
+            return
+
+        work = get_work_area()
+        # 有审批但 Gemini 不在前台/未打开时，临时停靠右下角确保必见
+        effective_pos = str(self.cfg.get("dockPosition", "bottom"))
+        target_rect: Rect | None = self.gemini_state.rect if (self.gemini_state.found and not self.gemini_state.minimized) else None
+        if self.approvals and target_rect is None:
+            effective_pos = "floating"
+
+        bw, bh = self._measure_bar_size()
+        x, y = compute_dock_geometry(
+            gemini_rect=target_rect,
+            work_area=work,
+            island_width=bw,
+            island_height=bh,
+            dock_position=effective_pos,
+            offset_x=int(self.cfg.get("offsetX", 0)),
+            offset_y=int(self.cfg.get("offsetY", 10)),
+            floating_x=self.cfg.get("floatingX"),
+            floating_y=self.cfg.get("floatingY"),
+        )
+        geom = (bw, bh, x, y)
+
+        if not self._visible:
+            self.root.geometry(f"{geom[0]}x{geom[1]}+{geom[2]}+{geom[3]}")
+            self.root.deiconify()
+            self.root.update_idletasks()
+            self._apply_native_styles()
+            move_window_fast(int(self.root.winfo_id()), geom[2], geom[3])
+            apply_round_region(int(self.root.winfo_id()), geom[0], geom[1], radius=geom[1] // 2)
+            self._visible = True
+            self._last_geometry = geom
+            if self._last_popup_sig != "none":
+                self._reposition_popup()
+                self.popup.deiconify()
+        elif force or geom != self._last_geometry:
+            size_changed = self._last_geometry is None or (geom[0], geom[1]) != (self._last_geometry[0], self._last_geometry[1])
+            if size_changed:
+                self.root.geometry(f"{geom[0]}x{geom[1]}+{geom[2]}+{geom[3]}")
+                self.root.update_idletasks()
+                apply_round_region(int(self.root.winfo_id()), geom[0], geom[1], radius=geom[1] // 2)
+            # 无论是否 force，均走 Win32 SetWindowPos 立即原生到位，避免 Tk 延迟 geometry 被吞
+            move_window_fast(int(self.root.winfo_id()), geom[2], geom[3])
+            self._last_geometry = geom
+            self._reposition_popup()
+
+    def _schedule_loops(self) -> None:
+        if self._closing:
+            return
+        self._tick_dock()
+        self.root.after(60, self._schedule_loops)
+
+    def _schedule_poll_loop(self) -> None:
+        if self._closing:
+            return
+        self._trigger_poll_now()
+        # 全自动审批模式 400ms 极速静默放行；有审批/抽屉 900ms；空闲 1800ms 低功耗
+        if self.cfg.get("autoApproveAll", False):
+            interval = 400
+        elif self.approvals or self.active_drawer:
+            interval = 900
+        else:
+            interval = 1800
+        self.root.after(interval, self._schedule_poll_loop)
+
+    def run(self) -> None:
+        self._tick_dock(force=True)
+        self._trigger_poll_now()
+        self.show_toast("桌面灵动岛已就绪（点「贴底」可切换贴顶/悬浮）", "ok", 3.2)
+        self.root.after(180, self._schedule_loops)
+        self.root.after(1200, self._schedule_poll_loop)
+        try:
+            self.root.mainloop()
+        finally:
+            self.shutdown()
+
+    def shutdown(self) -> None:
+        if self._closing:
+            return
+        self._closing = True
+        if self._memory_studio is not None:
+            try:
+                self._memory_studio.win.destroy()
+            except Exception:
+                pass
+            self._memory_studio = None
+        if self._hotkey:
+            self._hotkey.stop()
+        if self._tray:
+            self._tray.stop()
+        self.client.close()
+        try:
+            self.root.quit()
+            self.root.destroy()
+        except Exception:
+            pass
