@@ -10,6 +10,7 @@ from typing import Any
 import webbrowser
 
 from . import __version__
+from .auto_mention import AutoMentionWatcher
 from .bridge_client import BridgeClient, BridgeClientError
 from .browser_helper import (
     browser_profile_dir,
@@ -318,9 +319,10 @@ class DesktopIslandApp:
         self.root.update_idletasks()
         self._apply_native_styles()
 
-        # 系统托盘 & 全局热键
+        # 系统托盘、全局热键与无侵入自动续挂 @ 守望器
         self._hotkey: GlobalHotkeyListener | None = None
         self._tray: NativeTrayIcon | None = None
+        self._auto_mention: AutoMentionWatcher | None = None
         if enable_system_hooks:
             self._init_system_hooks()
 
@@ -337,6 +339,30 @@ class DesktopIslandApp:
             on_quit=lambda: self._schedule(self.shutdown),
         )
         self._tray.start()
+        store_root = self.config_dir or desktop_config_dir()
+        self._auto_mention = AutoMentionWatcher(
+            store_path=store_root / "activated_chats.json",
+            get_context=self._get_auto_mention_context,
+            on_state_change=lambda: self._schedule(self._update_bar_visuals),
+            on_injected=lambda name: self._schedule(
+                lambda n=name: self.show_toast(f"@{n}：已自动写入输入框（未改动剪贴板）", "ok", 1.8)
+            ),
+        )
+        self._auto_mention.start()
+
+    def _get_auto_mention_context(self) -> dict[str, Any]:
+        name = str(self.cfg.get("connectorName", "Gemini Bridge") or "Gemini Bridge")
+        active_calls = (self.dashboard or {}).get("activeCalls") or []
+        return {
+            "hwnd": self.gemini_state.hwnd if self.gemini_state.found else 0,
+            "is_foreground": bool(self.gemini_state.found and self.gemini_state.is_foreground),
+            "enabled": bool(self.cfg.get("autoMentionEnabled", True)),
+            "all_chats": bool(self.cfg.get("autoMentionAllChats", False)),
+            "has_active_calls": bool(active_calls),
+            "has_pending_approvals": bool(self.approvals),
+            "connector_name": name,
+            "mention_text": mention_prefix(name),
+        }
 
     def _schedule(self, fn) -> None:
         if self._closing:
@@ -479,7 +505,10 @@ class DesktopIslandApp:
         mid.pack(side="left", padx=(8, 4))
 
         mention_btn = self._make_btn(mid, "⚡ 贴 @", self._on_paste_mention, tone="primary", padx=9, pady=3, bold=True)
-        mention_btn.pack(side="left", padx=(0, 5))
+        mention_btn.pack(side="left", padx=(0, 4))
+
+        auto_mention_btn = self._make_btn(mid, "自动@", self._on_toggle_auto_mention_btn, padx=6, pady=3)
+        auto_mention_btn.pack(side="left", padx=(0, 5))
 
         ctx_btn = self._make_btn(mid, "● 12K · 5%", lambda: self.toggle_drawer("context"), padx=7, pady=3)
         ctx_btn.pack(side="left", padx=(0, 5))
@@ -523,6 +552,7 @@ class DesktopIslandApp:
             "dot": dot,
             "dot_id": dot_id,
             "status_lbl": status_lbl,
+            "auto_mention_btn": auto_mention_btn,
             "ctx_btn": ctx_btn,
             "mem_btn": mem_btn,
             "rec_btn": rec_btn,
@@ -661,7 +691,14 @@ class DesktopIslandApp:
         self._toast_until = time.time() + duration_sec
         self._render_popup(force=True)
 
-    def _paste_text_action(self, text: str, label: str, *, new_chat: bool = False) -> None:
+    def _paste_text_action(
+        self,
+        text: str,
+        label: str,
+        *,
+        new_chat: bool = False,
+        use_clipboard: bool = True,
+    ) -> None:
         paste = bool(self.cfg.get("pasteDirectlyIntoGemini", True))
         hwnd = self.gemini_state.hwnd if self.gemini_state.found else 0
         if self.active_drawer is not None:
@@ -672,14 +709,54 @@ class DesktopIslandApp:
             self._update_bar_visuals()
 
         def _worker() -> None:
-            ok, msg = focus_and_paste_into_gemini(text, hwnd, paste=paste, new_chat=new_chat)
+            ok, msg = focus_and_paste_into_gemini(
+                text,
+                hwnd,
+                paste=paste,
+                new_chat=new_chat,
+                use_clipboard=use_clipboard,
+            )
             self._schedule(lambda: self.show_toast(f"{label}：{msg}", "ok" if ok else "danger"))
 
         threading.Thread(target=_worker, daemon=True).start()
 
     def _on_paste_mention(self) -> None:
         name = self.cfg.get("connectorName", "Gemini Bridge")
-        self._paste_text_action(mention_prefix(name), f"@{name}")
+        if self._auto_mention is not None:
+            self._auto_mention.mark_manual_mention()
+        self._paste_text_action(mention_prefix(name), f"@{name}", use_clipboard=False)
+
+    def _on_toggle_auto_mention_btn(self) -> None:
+        enabled = bool(self.cfg.get("autoMentionEnabled", True))
+        all_chats = bool(self.cfg.get("autoMentionAllChats", False))
+        if not enabled:
+            self.cfg["autoMentionEnabled"] = True
+            save_config(self.cfg, self.config_dir)
+            if self._auto_mention is not None:
+                self._auto_mention.mark_manual_mention()
+            self._update_bar_visuals()
+            self.show_toast("已开启自动添加 @（当前对话聚焦空框自动补挂，不碰剪贴板）", "ok")
+            return
+        if all_chats:
+            self.cfg["autoMentionEnabled"] = False
+            save_config(self.cfg, self.config_dir)
+            self._update_bar_visuals()
+            self.show_toast("已关闭自动添加 @", "ok")
+            return
+        if self._auto_mention is not None:
+            chat_key = self._auto_mention.state.current_chat_key
+            if chat_key:
+                now_on, _ = self._auto_mention.toggle_current_chat()
+                self._update_bar_visuals()
+                self.show_toast(
+                    "已为当前对话开启自动补 @" if now_on else "已取消当前对话自动补 @（再点 ⚡ 贴 @ 可重新开启）",
+                    "ok",
+                )
+                return
+        self.cfg["autoMentionEnabled"] = False
+        save_config(self.cfg, self.config_dir)
+        self._update_bar_visuals()
+        self.show_toast("已关闭自动添加 @", "ok")
 
     def _on_paste_compact(self) -> None:
         name = self.cfg.get("connectorName", "Gemini Bridge")
@@ -884,6 +961,20 @@ class DesktopIslandApp:
 
         auto_mode = bool(self.cfg.get("autoApproveAll", False))
         w["perm_btn"].configure(text="⚡全自动" if auto_mode else "权限")
+
+        am_btn = w.get("auto_mention_btn")
+        if am_btn is not None:
+            am_enabled = bool(self.cfg.get("autoMentionEnabled", True))
+            am_all = bool(self.cfg.get("autoMentionAllChats", False))
+            am_chat_on = bool(self._auto_mention and self._auto_mention.is_current_chat_activated())
+            if not am_enabled:
+                am_text, am_bg, am_fg = "自动@ 关", p["btn_bg"], p["muted"]
+            elif am_all or am_chat_on:
+                am_text, am_bg, am_fg = "✓ 自动@", p["ok_soft"], p["ok"]
+            else:
+                am_text, am_bg, am_fg = "自动@", p["btn_bg"], p["accent"]
+            am_btn._gb_base_bg = am_bg  # type: ignore[attr-defined]
+            am_btn.configure(text=am_text, bg=am_bg, fg=am_fg)
 
         # 检测到新版本时，在顶栏 ⚙ 左侧实时亮起提醒胶囊；无新版时隐藏不占宽
         upd_btn = w.get("update_btn")
@@ -2326,8 +2417,10 @@ class DesktopIslandApp:
         r3.pack(fill="x", pady=(0, 6))
         toggles = [
             ("完全自动审批模式（本机 MCP 全部免确认放行）", "autoApproveAll"),
+            ("已激活对话自动添加 @（聚焦空框自动补挂，不碰剪贴板）", "autoMentionEnabled"),
+            ("所有对话自动添加 @（含新对话，免点首轮 ⚡ 贴 @）", "autoMentionAllChats"),
             ("Gemini 切走时自动隐藏灵动岛", "autoHideWhenUnfocused"),
-            ("点「⚡ 贴 @」直接聚焦并粘贴进 Gemini.exe", "pasteDirectlyIntoGemini"),
+            ("点「⚡ 贴 @」直接写入 Gemini 输入框（不碰剪贴板）", "pasteDirectlyIntoGemini"),
             ("待审批时播放本机提示音", "soundEnabled"),
             ("后台任务完成时播放提示音提醒", "taskDoneSound"),
             ("启动与后台自动检查桌面端更新", "autoCheckUpdates"),
@@ -2336,7 +2429,7 @@ class DesktopIslandApp:
             tr = tk.Frame(r3, bg=p["surface_alt"])
             tr.pack(fill="x", pady=2)
             tk.Label(tr, text=label, bg=p["surface_alt"], fg=p["ink"], font=("Microsoft YaHei UI", 9)).pack(side="left")
-            cur = bool(self.cfg.get(key, key != "autoApproveAll"))
+            cur = bool(self.cfg.get(key, key not in ("autoApproveAll", "autoMentionAllChats")))
             cmd = (lambda nxt=(not cur): self._set_auto_approve_mode(nxt)) if key == "autoApproveAll" else (lambda k=key, nxt=(not cur): self._set_cfg_and_rerender(k, nxt))
             self._make_btn(
                 tr,
@@ -2862,6 +2955,8 @@ class DesktopIslandApp:
             except Exception:
                 pass
             self._memory_studio = None
+        if self._auto_mention:
+            self._auto_mention.stop()
         if self._hotkey:
             self._hotkey.stop()
         if self._tray:

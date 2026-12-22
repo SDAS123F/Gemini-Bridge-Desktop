@@ -20,6 +20,8 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "hotkeyEnabled": True,
     "hotkeyLabel": "Alt+Shift+G",
     "pasteDirectlyIntoGemini": True,
+    "autoMentionEnabled": True,
+    "autoMentionAllChats": False,
     "autoApproveAll": False,
     "contextLimitTokens": 256000,
     "offsetX": 0,
@@ -84,6 +86,8 @@ def sanitize_config(raw: Any) -> dict[str, Any]:
         "autoCheckUpdates",
         "hotkeyEnabled",
         "pasteDirectlyIntoGemini",
+        "autoMentionEnabled",
+        "autoMentionAllChats",
         "autoApproveAll",
     ):
         if isinstance(raw.get(bool_key), bool):

@@ -2,7 +2,7 @@
 
 [English Overview](#english-overview) | [中文说明](#中文说明)
 
-> **Standalone Windows Dynamic Island companion** for the official **Google Gemini Desktop App (`Gemini.exe`)** — currently at **`v0.1.0`** (MIT License).
+> **Standalone Windows Dynamic Island companion** for the official **Google Gemini Desktop App (`Gemini.exe`)** — currently at **`v0.1.1`** (MIT License).
 >
 > Derived from our web enhanced edition [SDAS123F/Gemini-Bridge](https://github.com/SDAS123F/Gemini-Bridge), whose underlying local MCP bridge architecture was originally created by [Sword-New-New/Gemini-Bridge](https://github.com/Sword-New-New/Gemini-Bridge) (`v0.1.6`, MIT). Maintained and updated independently from the browser extension while sharing the exact same local MCP service and memory vault.
 
@@ -15,7 +15,7 @@
 
 ### Key Features
 - **Zero-Injection Window-Docked Dynamic Island**: Automatically attaches to the bottom or top edge of `Gemini.exe` with smooth 144Hz Win32 dragging, double-click recenter, auto-hide when unfocused, native system tray icon, and light/dark theme switching.
-- **Official Shortcut Integration**: One-click **`⚡ 贴 @`** or global hotkey **`Alt + Shift + G`** uses official Gemini Desktop shortcuts (`Shift+Esc` to focus prompt box, `Ctrl+Shift+O` for new chat) + `Ctrl+V` to paste cleanly without ever auto-pressing Enter.
+- **Zero-Clipboard Direct `@` Typing & Auto-Reattach**: Clicking **`⚡ 贴 @`** or pressing **`Alt + Shift + G`** focuses the prompt box (`Shift+Esc`) and types `@Gemini Bridge ` directly via Win32 `SendInput(KEYEVENTF_UNICODE)` **without overwriting your system clipboard**; plus an optional read-only Windows UI Automation watcher (**`自动@`**) that automatically re-adds `@Gemini Bridge ` when returning to an activated chat's empty prompt box (with anti-overwrite backoff if you manually delete it, and never auto-presses Enter).
 - **Context Meter & Interactive Memory Pickers**: Real-time MCP context meter (`128K / 256K / 1M` limits), one-click `/compact` checkpoint saving, and interactive pickers to choose which project/memory to save into, recall from, or resume in a new chat.
 - **Visual Memory Drawer & Dual-Pane Memory Studio**: Search memories, checkpoints, and project packs right from the island, or open the standalone dual-pane Memory Studio (`MemoryStudioWindow`) for editing, deleting, and multi-select batch injection. Fully shares `~/.gemini/bridge_memory` with the web edition.
 - **Always-On-Top Approval Cards, Task-Done Chime & Self-Updater**: Pops up native approval cards with adjustable Windows audio chimes (`0–100%`) and plays a gentle chime when background tool tasks finish; includes an optional **Local Full Auto-Approve** switch (100% local MCP approval, never clicks Google's own UI dialogs) plus automatic update checks pinned to `SDAS123F/Gemini-Bridge-Desktop` with a live top-bar `⬆ 新版` alert pill and one-click in-place update with rollback.
@@ -34,7 +34,7 @@
 <a id="中文说明"></a>
 ## 中文说明
 
-面向 **Google Gemini 官方 Windows 桌面端（`Gemini.exe`）** 的独立随动「桌面灵动岛」伴侣，当前版本 `v0.1.0`。
+面向 **Google Gemini 官方 Windows 桌面端（`Gemini.exe`）** 的独立随动「桌面灵动岛」伴侣，当前版本 `v0.1.1`。
 
 ### 开源继承与致谢
 - **最底层开源项目**：[Sword-New-New/Gemini-Bridge](https://github.com/Sword-New-New/Gemini-Bridge)（`v0.1.6`，MIT License）——非常感谢原作者搭好的本地 MCP 桥接架构与本机审批控制协议。
@@ -46,6 +46,11 @@
 ---
 
 ## 更新记录
+
+### `v0.1.1`
+- **点「⚡ 贴 @」不再覆盖剪贴板**：点击顶栏 **`⚡ 贴 @`**、抽屉 **`⚡ 唤醒 @`**、全局热键 `Alt + Shift + G` 或托盘菜单时，改由 Win32 `SendInput(KEYEVENTF_UNICODE)` 直接写入 Gemini 输入框，**完全保留你原本复制的文本/图片/文件**，也不会污染 `Win + V` 剪贴板历史，且不受中文输入法状态干扰。
+- **继承网页端「自动添加 `@Gemini Bridge`」能力**：新增零注入、纯只读 Windows UI Automation 守望器与顶栏 **`自动@` / `✓ 自动@`** 快捷开关——点击一次 `⚡ 贴 @` 激活当前对话（或开启「所有对话自动添加 `@`」），之后发完消息或切回空输入框时自动无剪贴板补上 `@Gemini Bridge `；严格避开回答生成中与审批中，若你手动退格删掉刚补上的 `@` 会立即静默退避，绝不反复强塞，也绝不自动按回车。
+- **补充桌面端不开 TUN 卡登录授权的避坑指引**：在文档中整理了官方客户端底层 `sys_preferences.json` 启用 `EnableProxyResolver` 的解决方法。
 
 ### `v0.1.0`（桌面端独立版首发）
 - **随动吸附桌面灵动岛**：自动识别官方 `Gemini.exe` 主窗口，支持 144Hz 原生 Win32 丝滑拖动、双击手柄居中归位、`贴底 ↔ 贴顶` 瞬切、失焦自动隐藏、系统托盘常驻与深浅主题切换。
@@ -176,7 +181,8 @@
 
 | 操作 / 快捷键 | 作用 |
 | :--- | :--- |
-| 点击 **`⚡ 贴 @`** 或全局按下 **`Alt + Shift + G`** | 自动聚焦 `Gemini.exe` 输入框并贴入 `@Gemini Bridge `（只粘贴不自动回车） |
+| 点击 **`⚡ 贴 @`** 或全局按下 **`Alt + Shift + G`** | 自动聚焦 `Gemini.exe` 输入框并直接写入 `@Gemini Bridge `（**不改动系统剪贴板**，绝不自动回车） |
+| 点击 **`自动@`** / **`✓ 自动@`** | 切换当前对话的自动续挂 `@Gemini Bridge`（发完消息或聚焦空输入框自动补上，可在 `⚙` 设置里切为所有对话生效） |
 | 按住左侧圆点 / 状态名拖动 | 自由微调灵动岛在 Gemini 窗口内的相对位置 |
 | 双击左侧圆点 / 状态名 | 一键居中归位到窗口默认停靠点 |
 | 点击 **`贴底` / `贴顶`** | 在窗口底部与顶部之间瞬间切换停靠 |
@@ -208,12 +214,25 @@ python -m bridge_desktop --state-dir D:\GeminiBridge  # 指定自定义后端状
 1. **为什么对 Google 账号与桌面端客户端几乎零风控**：
    - **零篡改、零注入**：绝不修改 `Gemini.exe` 安装目录里的任何文件，不解包 `app.asar`，不使用 DLL 注入、`WriteProcessMemory` 或 `--remote-debugging-port`。
    - **只读进程名识别**：程序调用 `OpenProcess` 仅申请最低只读权限 `PROCESS_QUERY_LIMITED_INFORMATION`，只用来识别前台窗口是否为 `Gemini.exe` 以决定灵动岛贴靠位置。
-   - **只粘贴、不自动发送**：所有快捷注入只使用剪贴板和官方内置快捷键（`Shift+Esc` / `Ctrl+Shift+O` / `Ctrl+V`），代码里**绝不发送回车键**，完全由你确认后手动发送。
+   - **只写入、不自动发送**：短前缀 `⚡ 贴 @` 与自动续挂直接走标准 `SendInput(KEYEVENTF_UNICODE)` 不碰剪贴板，长记忆包走官方内置快捷键（`Shift+Esc` / `Ctrl+Shift+O` / `Ctrl+V`）；状态感知仅通过 Windows 标准只读 UI Automation 接口读取空框与生成状态，绝不自动点官方权限按钮，代码里**绝不发送回车键**，完全由你确认后手动发送。
    - **纯本地优先、极简联网**：桌面灵动岛不上传任何聊天内容、剪贴板或记忆数据；除在用户开启「自动检查更新」时仅向 GitHub Releases 查询 `SDAS123F/Gemini-Bridge-Desktop` 的最新版本号（可在设置里随时关闭）外，不发起其他外网请求。
 2. **开启「⚡ 完全自动审批模式」的本机风险提示**：
    - 「完全自动审批」只发生在你本机的 Gemini Bridge 审批队列中，不会触碰谷歌官方弹窗，对账号无影响。
    - 但开启后 AI 读写文件或执行终端命令将不再弹窗询问。建议**仅在自己熟悉、有 Git 版本控制或备份的工作区开启**；处理外部陌生文档或大范围删文件前，点击顶栏 `⚡全自动` 即可 1 秒切回「恢复询问」。
 3. **免责声明**：本工具按 [MIT License](LICENSE) 按现状（AS-IS）提供。因违反目标平台服务条款、误授权、暴露个人端点或模型输出错误导致的账号限制、数据丢失或其他损失，需由使用者自行承担。
+
+---
+
+## 常见问题
+
+- **官方 Gemini 桌面端不开代理软件 TUN 模式时，卡在登录授权界面怎么办？**
+  - 官方 `Gemini.exe` 底层负责 OAuth 鉴权的原生网络模块默认忽略系统代理。在 `%LOCALAPPDATA%\Google\Gemini\Config\sys_preferences.json` 中写入：
+    ```json
+    {
+      "EnableProxyResolver": true
+    }
+    ```
+    然后把后台所有 `Gemini.exe` 和 `GeminiAppLauncher.exe` 进程彻底退出后重新启动，即可正常走系统代理完成登录。
 
 ---
 

@@ -81,6 +81,7 @@ MF_SEPARATOR = 0x0800
 
 INPUT_KEYBOARD = 1
 KEYEVENTF_KEYUP = 0x0002
+KEYEVENTF_UNICODE = 0x0004
 VK_CONTROL = 0x11
 VK_V = 0x56
 
@@ -640,25 +641,64 @@ def _send_ctrl_v() -> bool:
     return _send_key_chord([VK_CONTROL, VK_V])
 
 
+def _send_unicode_text(text: str) -> bool:
+    """直接通过 Win32 SendInput(KEYEVENTF_UNICODE) 键入短文本，不覆写系统剪贴板也不受输入法干扰。"""
+    if not IS_WINDOWS or not text:
+        return False
+    raw = text.encode("utf-16-le")
+    code_units = [int.from_bytes(raw[i : i + 2], "little") for i in range(0, len(raw), 2)]
+    if not code_units:
+        return False
+    arr = (_INPUT * (len(code_units) * 2))()
+    idx = 0
+    for unit in code_units:
+        arr[idx].type = INPUT_KEYBOARD
+        arr[idx].union.ki.wVk = 0
+        arr[idx].union.ki.wScan = unit
+        arr[idx].union.ki.dwFlags = KEYEVENTF_UNICODE
+        idx += 1
+        arr[idx].type = INPUT_KEYBOARD
+        arr[idx].union.ki.wVk = 0
+        arr[idx].union.ki.wScan = unit
+        arr[idx].union.ki.dwFlags = KEYEVENTF_UNICODE | KEYEVENTF_KEYUP
+        idx += 1
+    sent = int(user32.SendInput(idx, ctypes.byref(arr), ctypes.sizeof(_INPUT)))
+    return sent == idx
+
+
 def focus_and_paste_into_gemini(
     text: str,
     gemini_hwnd: int = 0,
     *,
     paste: bool = True,
     new_chat: bool = False,
+    use_clipboard: bool = True,
 ) -> tuple[bool, str]:
-    """写入剪贴板；使用官方原生快捷键（Shift+Esc 聚焦输入框 / Ctrl+Shift+O 新建对话）+ Ctrl+V 零点击贴入。"""
-    if not set_clipboard_text(text):
-        return False, "写入系统剪贴板失败"
-    if not paste or not IS_WINDOWS:
-        return True, "已复制到剪贴板"
+    """将文本送入 Gemini 输入框（绝不自动按回车）。
+
+    - use_clipboard=False（用于「⚡ 贴 @」等短前缀）：绝不写入系统剪贴板，
+      直接用官方原生快捷键 Shift+Esc 聚焦输入框后以 KEYEVENTF_UNICODE 键入，保留用户原剪贴板。
+    - use_clipboard=True（用于长提示词/记忆注入）：写入剪贴板并 Shift+Esc + Ctrl+V 贴入。
+    """
+    if use_clipboard:
+        if not set_clipboard_text(text):
+            return False, "写入系统剪贴板失败"
+        if not paste or not IS_WINDOWS:
+            return True, "已复制到剪贴板"
+    else:
+        if not IS_WINDOWS:
+            return False, "当前系统不支持直接写入输入框"
+        if not paste:
+            return False, "请先在设置中开启「直接聚焦并输入到 Gemini.exe」"
 
     hwnd = gemini_hwnd
     if not hwnd or not user32.IsWindow(wintypes.HWND(hwnd)):
         st = find_gemini_desktop_window()
         hwnd = st.hwnd if st.found else 0
     if not hwnd:
-        return True, "已复制到剪贴板（未检测到 Gemini 桌面端窗口）"
+        if use_clipboard:
+            return True, "已复制到剪贴板（未检测到 Gemini 桌面端窗口）"
+        return False, "未检测到 Gemini 桌面端窗口（未改动剪贴板）"
 
     try:
         h = wintypes.HWND(hwnd)
@@ -677,11 +717,17 @@ def focus_and_paste_into_gemini(
         # 官方快捷键 Shift+Esc：零点击直接聚焦 Gemini 输入框（Go to prompt box）
         _send_key_chord([VK_SHIFT, VK_ESCAPE])
         time.sleep(0.07)
+        if not use_clipboard:
+            if _send_unicode_text(text):
+                return True, "已新开对话并写入 Gemini（未改动剪贴板）" if new_chat else "已自动写入输入框（未改动剪贴板）"
+            return False, "写入 Gemini 输入框失败（未改动剪贴板）"
         if _send_ctrl_v():
             return True, "已新开对话并贴入 Gemini" if new_chat else "已自动聚焦输入框并贴入 Gemini"
         return True, "已复制到剪贴板，请直接按 Ctrl+V"
     except Exception:
-        return True, "已复制到剪贴板，请直接按 Ctrl+V"
+        if use_clipboard:
+            return True, "已复制到剪贴板，请直接按 Ctrl+V"
+        return False, "写入 Gemini 输入框失败（未改动剪贴板）"
 
 
 class SingleInstanceMutex:

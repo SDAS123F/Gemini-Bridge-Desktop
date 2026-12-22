@@ -251,7 +251,7 @@ class TestBridgeClientAndHelpers(unittest.TestCase):
         )
 
     def test_ui_helpers(self):
-        self.assertEqual(__version__, "0.1.0")
+        self.assertEqual(__version__, "0.1.1")
         self.assertEqual(resolve_palette("light")["dark"], False)
         self.assertEqual(resolve_palette("dark")["dark"], True)
         self.assertEqual(format_approval_risk({"action": "machine_write"})[1], "danger")
@@ -565,6 +565,168 @@ class TestSelfUpdaterAndDoneChime(unittest.TestCase):
             r2 = import_cookies_to_isolated_browser(state_dir, sample_txt)
             self.assertEqual(r2["imported"], 1)
             self.assertEqual(r2["skippedGoogle"], 1)
+
+
+class TestDirectMentionInput(unittest.TestCase):
+    def test_focus_and_paste_without_clipboard_preserves_user_clipboard(self):
+        from unittest.mock import patch
+        import bridge_desktop.win32_dock as wd
+
+        typed: list[str] = []
+        chords: list[list[int]] = []
+
+        with (
+            patch.object(wd, "IS_WINDOWS", True),
+            patch.object(wd, "set_clipboard_text", side_effect=AssertionError("不得覆写系统剪贴板")),
+            patch.object(wd, "_wait_modifiers_released", return_value=None),
+            patch.object(wd, "_send_key_chord", side_effect=lambda vks: chords.append(list(vks)) or True),
+            patch.object(wd, "_send_unicode_text", side_effect=lambda txt: typed.append(txt) or True),
+            patch.object(wd.user32, "IsWindow", return_value=1),
+            patch.object(wd.user32, "IsIconic", return_value=0),
+            patch.object(wd.user32, "GetForegroundWindow", return_value=12345),
+        ):
+            ok, msg = wd.focus_and_paste_into_gemini(
+                "@Gemini Bridge ",
+                gemini_hwnd=12345,
+                paste=True,
+                new_chat=False,
+                use_clipboard=False,
+            )
+            self.assertTrue(ok)
+            self.assertIn("未改动剪贴板", msg)
+            self.assertEqual(typed, ["@Gemini Bridge "])
+            self.assertEqual(chords, [[wd.VK_SHIFT, wd.VK_ESCAPE]])
+
+
+class TestAutoMentionStateMachine(unittest.TestCase):
+    def test_activate_auto_reinject_and_manual_delete_suppression(self):
+        from bridge_desktop.auto_mention import (
+            AutoMentionStateMachine,
+            ComposerSnapshot,
+            normalize_chat_key,
+        )
+
+        self.assertEqual(normalize_chat_key("https://gemini.google.com/app/abc123?hl=zh"), "/app/abc123")
+
+        with tempfile.TemporaryDirectory() as td:
+            store = Path(td) / "activated_chats.json"
+            sm = AutoMentionStateMachine(store_path=store)
+
+            # 1. 未激活对话不自动插入
+            blank_snap = ComposerSnapshot(
+                available=True,
+                chat_key="https://gemini.google.com/app/chat01",
+                editor_found=True,
+                editor_focused=True,
+                editor_blank=True,
+                editor_text="",
+                has_mention=False,
+                is_generating=False,
+            )
+            ok, reason = sm.evaluate(
+                blank_snap,
+                enabled=True,
+                all_chats=False,
+                is_foreground=True,
+                has_active_calls=False,
+                has_pending_approvals=False,
+                connector_name="Gemini Bridge",
+                now=10.0,
+            )
+            self.assertFalse(ok)
+            self.assertEqual(reason, "not_activated")
+
+            # 2. 用户点击 ⚡ 贴 @ 激活该对话并持久化
+            sm.mark_manual_mention(now=11.0)
+            self.assertTrue(sm.is_chat_activated("/app/chat01"))
+            self.assertTrue(store.is_file())
+
+            # 3. 若用户紧接着把刚贴上的纯 @ 前缀手动退格删空 -> 识别为手动删除并静默退避，绝不鬼畜塞回
+            ok, reason = sm.evaluate(
+                blank_snap,
+                enabled=True,
+                all_chats=False,
+                is_foreground=True,
+                has_active_calls=False,
+                has_pending_approvals=False,
+                connector_name="Gemini Bridge",
+                now=15.0,
+            )
+            self.assertFalse(ok)
+            self.assertEqual(reason, "user_cleared")
+
+            # 4. 用户发了实质消息并触发生成 -> 生成中不插入
+            gen_snap = ComposerSnapshot(
+                available=True,
+                chat_key="/app/chat01",
+                editor_found=True,
+                editor_focused=True,
+                editor_blank=True,
+                is_generating=True,
+            )
+            ok, reason = sm.evaluate(
+                gen_snap,
+                enabled=True,
+                all_chats=False,
+                is_foreground=True,
+                has_active_calls=False,
+                has_pending_approvals=False,
+                connector_name="Gemini Bridge",
+                now=16.0,
+            )
+            self.assertFalse(ok)
+            self.assertEqual(reason, "busy")
+
+            # 5. 生成结束且输入框聚焦为空 -> 自动补挂 @Gemini Bridge
+            ok, reason = sm.evaluate(
+                blank_snap,
+                enabled=True,
+                all_chats=False,
+                is_foreground=True,
+                has_active_calls=False,
+                has_pending_approvals=False,
+                connector_name="Gemini Bridge",
+                now=18.0,
+            )
+            self.assertTrue(ok)
+            self.assertEqual(reason, "auto_inject")
+
+            # 6. 冷却期内防双插
+            ok, reason = sm.evaluate(
+                blank_snap,
+                enabled=True,
+                all_chats=False,
+                is_foreground=True,
+                has_active_calls=False,
+                has_pending_approvals=False,
+                connector_name="Gemini Bridge",
+                now=18.5,
+            )
+            self.assertFalse(ok)
+
+            # 7. 重新加载持久化已激活对话列表 & 新对话开启 all_chats 自动触发
+            sm2 = AutoMentionStateMachine(store_path=store)
+            self.assertTrue(sm2.is_chat_activated("/app/chat01"))
+            other_snap = ComposerSnapshot(
+                available=True,
+                chat_key="https://gemini.google.com/app/newchat99",
+                editor_found=True,
+                editor_focused=True,
+                editor_blank=True,
+                is_generating=False,
+            )
+            ok2, reason2 = sm2.evaluate(
+                other_snap,
+                enabled=True,
+                all_chats=True,
+                is_foreground=True,
+                has_active_calls=False,
+                has_pending_approvals=False,
+                connector_name="Gemini Bridge",
+                now=30.0,
+            )
+            self.assertTrue(ok2)
+            self.assertEqual(reason2, "auto_inject")
 
 
 if __name__ == "__main__":
