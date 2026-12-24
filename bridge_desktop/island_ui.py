@@ -118,7 +118,9 @@ POLICY_LABELS: list[tuple[str, str]] = [
     ("delete", "移入回收站"),
     ("command", "项目命令"),
     ("push", "Git 推送"),
-    ("plugin:machine_ops", "全机读写与任意目录命令"),
+    ("power", "高权限扩展操作"),
+    ("plugin:machine", "全机文件读写与终端"),
+    ("plugin:machine_ops", "全机整理、文档与剪贴板"),
     ("plugin:web", "内置浏览器与 Web 预览"),
 ]
 
@@ -127,6 +129,119 @@ DECISION_CHOICES: list[tuple[str, str]] = [
     ("ask", "询问"),
     ("deny", "禁止"),
 ]
+
+
+def _loaded_plugin_keys(dash: dict[str, Any] | None) -> list[str]:
+    plugins = (dash or {}).get("plugins") or []
+    keys: list[str] = []
+    for item in plugins:
+        if isinstance(item, dict):
+            pk = str(item.get("permissionKey") or "").strip()
+            if pk and pk not in keys:
+                keys.append(pk)
+    return keys
+
+
+def _default_policy_payload(
+    connection_id: str,
+    plugin_keys: list[str],
+    *,
+    has_command: bool,
+) -> dict[str, Any]:
+    payload: dict[str, Any] = {
+        "connectionId": connection_id,
+        "read": "ask",
+        "write": "ask",
+        "delete": "deny",
+        "push": "deny",
+        "power": "deny",
+        "tasks": {},
+        "plugins": {pk: "deny" for pk in plugin_keys},
+    }
+    if has_command:
+        payload["command"] = "ask"
+        payload["commandAllowPrefixes"] = []
+    return payload
+
+
+def resolve_project_policy_targets(
+    dash: dict[str, Any] | None,
+    project_id: str | None = None,
+) -> list[dict[str, Any]]:
+    """构造指定项目（或全部项目）在所有已配对连接器下的策略目标，确保新项目以 revision=0 正确初始化而非错绑旧项目。"""
+    if not isinstance(dash, dict):
+        return []
+    projects = [p for p in (dash.get("projects") or []) if isinstance(p, dict) and p.get("id")]
+    if project_id:
+        projects = [p for p in projects if str(p.get("id")) == project_id]
+    if not projects:
+        return []
+
+    existing = [x for x in (dash.get("policies") or []) if isinstance(x, dict)]
+    connections = [c for c in (dash.get("connections") or []) if isinstance(c, dict) and c.get("id")]
+    conn_ids: list[str] = [str(c["id"]) for c in connections]
+    for row in existing:
+        cid = str((row.get("policy") or {}).get("connectionId") or row.get("connectionId") or "").strip()
+        if cid and cid not in conn_ids:
+            conn_ids.append(cid)
+    if not conn_ids:
+        return []
+
+    plugin_keys = _loaded_plugin_keys(dash)
+    has_command = bool((dash.get("capabilities") or {}).get("command"))
+    by_key: dict[tuple[str, str], dict[str, Any]] = {}
+    for row in existing:
+        pid = str(row.get("projectId") or "").strip()
+        pol = row.get("policy") if isinstance(row.get("policy"), dict) else {}
+        cid = str(pol.get("connectionId") or row.get("connectionId") or "").strip()
+        if pid and cid:
+            by_key[(cid, pid)] = row
+
+    targets: list[dict[str, Any]] = []
+    for proj in projects:
+        pid = str(proj["id"])
+        for cid in conn_ids:
+            found = by_key.get((cid, pid))
+            if found is not None:
+                pol = dict(found.get("policy") or {})
+                pol.setdefault("connectionId", cid)
+                pol.setdefault("tasks", {})
+                pol["plugins"] = dict(pol.get("plugins") or {})
+                for pk in plugin_keys:
+                    pol["plugins"].setdefault(pk, "deny")
+                if has_command:
+                    pol.setdefault("command", "ask")
+                    pol.setdefault("commandAllowPrefixes", [])
+                targets.append({
+                    "projectId": pid,
+                    "connectionId": cid,
+                    "revision": int(found.get("revision") or 0),
+                    "policy": pol,
+                })
+            else:
+                targets.append({
+                    "projectId": pid,
+                    "connectionId": cid,
+                    "revision": 0,
+                    "policy": _default_policy_payload(cid, plugin_keys, has_command=has_command),
+                })
+    return targets
+
+
+def _policy_needs_auto_allow(entry: dict[str, Any], plugin_keys: list[str], *, has_command: bool) -> bool:
+    if int(entry.get("revision") or 0) == 0:
+        return True
+    pol = entry.get("policy") or {}
+    for k in ("read", "write", "delete", "push", "power"):
+        if pol.get(k) != "allow":
+            return True
+    if has_command and pol.get("command") != "allow":
+        return True
+    pmap = pol.get("plugins") or {}
+    for pk in plugin_keys:
+        if pmap.get(pk) != "allow":
+            return True
+    return False
 
 
 def resolve_palette(theme_setting: str) -> dict[str, Any]:
@@ -270,6 +385,7 @@ class DesktopIslandApp:
         self._closing: bool = False
         self._seen_approval_ids: set[str] = set()
         self._auto_approved_count: int = 0
+        self._last_auto_policy_sync_at: float = 0.0
         self._active_call_ids: set[str] = set()
         self._active_call_since: float = 0.0
         self._update_info: dict[str, Any] = {}
@@ -874,11 +990,23 @@ class DesktopIslandApp:
                 self._toast_tone = "ok"
                 self._toast_until = time.time() + 1.8
 
-        # 维护当前选中项目
+        # 维护当前选中项目（若后端默认工作区变化，或当前项不存在，跟随最新默认项目）
         projects = (dash or {}).get("projects") or []
         if projects and not any(pr.get("id") == self.selected_project_id for pr in projects):
             default_proj = next((pr for pr in projects if pr.get("isDefault")), projects[0])
             self.selected_project_id = str(default_proj.get("id") or "")
+
+        # 若已开启「完全自动审批」，检测到新添加或未授权的工作区时自动静默同步全放行策略，防止新项目在策略层被直接 denied
+        svc_ready = ((dash or {}).get("service") or {}).get("state") == "ready"
+        if svc_ready and bool(self.cfg.get("autoApproveAll", False)) and self.selected_project_id:
+            now_sync = time.time()
+            if now_sync - self._last_auto_policy_sync_at >= 8.0:
+                pkeys = _loaded_plugin_keys(dash)
+                has_cmd = bool(((dash or {}).get("capabilities") or {}).get("command"))
+                cur_targets = resolve_project_policy_targets(dash, self.selected_project_id)
+                if cur_targets and any(_policy_needs_auto_allow(t, pkeys, has_command=has_cmd) for t in cur_targets):
+                    self._last_auto_policy_sync_at = now_sync
+                    self._apply_bulk_policy("allow", toast_ok=f"⚡ 已自动为「{self.selected_project_id}」同步全放行策略")
 
         # 新到达待确认审批 -> 响提示音 + 自动亮起
         new_ids = [str(a.get("id") or "") for a in pending if str(a.get("id") or "") not in self._seen_approval_ids]
@@ -1855,9 +1983,8 @@ class DesktopIslandApp:
             font=("Microsoft YaHei UI", 8),
         ).pack(fill="x", pady=(4, 0))
 
-        policies = (self.dashboard or {}).get("policies") or []
-        entry = next((x for x in policies if x.get("projectId") == self.selected_project_id), None) or (policies[0] if policies else None)
-        if not entry:
+        targets = resolve_project_policy_targets(self.dashboard, self.selected_project_id)
+        if not targets:
             tk.Label(
                 parent,
                 text="未检测到已启动的 Gemini Bridge 服务或工作区项目，请先启动本机 Gemini Bridge。",
@@ -1870,14 +1997,23 @@ class DesktopIslandApp:
             ).pack(fill="x")
             return
 
+        entry = targets[0]
         pid = str(entry.get("projectId") or "")
-        rev = int(entry.get("revision") or 1)
         policy_obj = dict(entry.get("policy") or {})
         plugins_map = dict(policy_obj.get("plugins") or {})
+        loaded_plugins = set(_loaded_plugin_keys(self.dashboard))
+        has_command = bool(((self.dashboard or {}).get("capabilities") or {}).get("command"))
 
-        for key, label in POLICY_LABELS:
-            row = tk.Frame(parent, bg=p["surface_alt"], padx=8, pady=5)
-            row.pack(fill="x", pady=(0, 4))
+        visible_labels = [
+            (key, label)
+            for key, label in POLICY_LABELS
+            if (key != "command" or has_command or "command" in policy_obj)
+            and (not key.startswith("plugin:") or key.split(":", 1)[1] in loaded_plugins or key.split(":", 1)[1] in plugins_map)
+        ]
+
+        for key, label in visible_labels:
+            row = tk.Frame(parent, bg=p["surface_alt"], padx=8, pady=4)
+            row.pack(fill="x", pady=(0, 3))
             tk.Label(
                 row,
                 text=label,
@@ -1886,7 +2022,7 @@ class DesktopIslandApp:
                 font=("Microsoft YaHei UI", 9),
             ).pack(side="left")
 
-            cur_val = plugins_map.get(key.split(":", 1)[1], "ask") if key.startswith("plugin:") else policy_obj.get(key, "ask")
+            cur_val = plugins_map.get(key.split(":", 1)[1], "deny") if key.startswith("plugin:") else policy_obj.get(key, "ask")
             btns = tk.Frame(row, bg=p["surface_alt"])
             btns.pack(side="right")
             for val, txt in DECISION_CHOICES:
@@ -1895,7 +2031,7 @@ class DesktopIslandApp:
                 self._make_btn(
                     btns,
                     txt,
-                    lambda k=key, v=val, pr=pid, rv=rev, po=policy_obj: self._update_policy_field(pr, rv, po, k, v),
+                    lambda k=key, v=val, pr=pid: self._update_policy_field(pr, k, v),
                     tone=tone,
                     padx=7,
                     pady=2,
@@ -1909,7 +2045,8 @@ class DesktopIslandApp:
         self._update_bar_visuals()
         self._render_popup(force=True)
         if enabled:
-            self._apply_bulk_policy("allow", toast_ok="已开启完全自动审批：所有本机 MCP 操作免确认放行")
+            self._last_auto_policy_sync_at = time.time()
+            self._apply_bulk_policy("allow", toast_ok="已开启完全自动审批：所有本机工作区与全机权限均已放行")
             self._trigger_poll_now()
         else:
             self.show_toast("已关闭完全自动审批模式", "ok")
@@ -1920,23 +2057,29 @@ class DesktopIslandApp:
         self._apply_bulk_policy("ask", keep_read_allow=True, toast_ok="已恢复默认安全询问策略（只读保持允许）")
 
     def _apply_bulk_policy(self, decision: str, *, keep_read_allow: bool = False, toast_ok: str = "策略已更新") -> None:
-        policies = list((self.dashboard or {}).get("policies") or [])
+        dash = self.dashboard
+        targets = resolve_project_policy_targets(dash, None)
+        loaded_plugins = _loaded_plugin_keys(dash)
+        has_command = bool(((dash or {}).get("capabilities") or {}).get("command"))
 
         def _worker() -> None:
             try:
-                for entry in policies:
+                for entry in targets:
                     pid = str(entry.get("projectId") or "")
                     if not pid:
                         continue
-                    rev = int(entry.get("revision") or 1)
+                    rev = int(entry.get("revision") or 0)
                     next_policy = dict(entry.get("policy") or {})
                     next_plugins = dict(next_policy.get("plugins") or {})
-                    for key, _label in POLICY_LABELS:
-                        val = "allow" if (keep_read_allow and key == "read") else decision
-                        if key.startswith("plugin:"):
-                            next_plugins[key.split(":", 1)[1]] = val
-                        else:
-                            next_policy[key] = val
+                    for key in ("read", "write", "delete", "push", "power"):
+                        next_policy[key] = "allow" if (keep_read_allow and key == "read") else decision
+                    if has_command or "command" in next_policy:
+                        next_policy["command"] = decision
+                        next_policy.setdefault("commandAllowPrefixes", [])
+                    next_policy.setdefault("tasks", {})
+                    for pk in set(loaded_plugins) | set(next_plugins):
+                        if not loaded_plugins or pk in loaded_plugins:
+                            next_plugins[pk] = decision
                     next_policy["plugins"] = next_plugins
                     self.client.save_policy(pid, next_policy, rev)
                 self._schedule(lambda: (self.show_toast(toast_ok, "ok"), self._trigger_poll_now()))
@@ -1944,28 +2087,44 @@ class DesktopIslandApp:
                 err_msg = str(exc)
                 self._schedule(lambda m=err_msg: self.show_toast(f"批量更新策略失败：{m}", "danger", 3.5))
 
-        if policies:
+        if targets:
             threading.Thread(target=_worker, daemon=True).start()
         else:
             self.show_toast(toast_ok, "ok")
 
-    def _update_policy_field(self, project_id: str, revision: int, base_policy: dict[str, Any], key: str, value: str) -> None:
-        next_policy = dict(base_policy)
-        next_plugins = dict(next_policy.get("plugins") or {})
-        if key.startswith("plugin:"):
-            next_plugins[key.split(":", 1)[1]] = value
-            next_policy["plugins"] = next_plugins
-        else:
-            next_policy[key] = value
+    def _update_policy_field(self, project_id: str, key: str, value: str) -> None:
+        dash = self.dashboard
+        targets = resolve_project_policy_targets(dash, project_id)
+        loaded_plugins = set(_loaded_plugin_keys(dash))
+        has_command = bool(((dash or {}).get("capabilities") or {}).get("command"))
 
         def _worker() -> None:
             try:
-                self.client.save_policy(project_id, next_policy, revision)
+                for entry in targets:
+                    rev = int(entry.get("revision") or 0)
+                    next_policy = dict(entry.get("policy") or {})
+                    next_plugins = dict(next_policy.get("plugins") or {})
+                    if loaded_plugins:
+                        next_plugins = {k: v for k, v in next_plugins.items() if k in loaded_plugins}
+                    if key.startswith("plugin:"):
+                        pk = key.split(":", 1)[1]
+                        next_plugins[pk] = value
+                        next_policy["plugins"] = next_plugins
+                    else:
+                        next_policy[key] = value
+                        next_policy["plugins"] = next_plugins
+                    if has_command:
+                        next_policy.setdefault("command", "ask")
+                        next_policy.setdefault("commandAllowPrefixes", [])
+                    next_policy.setdefault("tasks", {})
+                    self.client.save_policy(project_id, next_policy, rev)
                 self._schedule(lambda: (self.show_toast("权限已实时生效", "ok"), self._trigger_poll_now()))
             except Exception as exc:
-                self._schedule(lambda: self.show_toast(f"保存权限失败：{exc}", "danger", 3.5))
+                err_msg = str(exc)
+                self._schedule(lambda m=err_msg: self.show_toast(f"保存权限失败：{m}", "danger", 3.5))
 
-        threading.Thread(target=_worker, daemon=True).start()
+        if targets:
+            threading.Thread(target=_worker, daemon=True).start()
 
     def _get_memory_dirs(self) -> tuple[str, str]:
         mi = (self.dashboard or {}).get("memoryInfo") or {}

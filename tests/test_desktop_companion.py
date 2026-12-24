@@ -729,5 +729,59 @@ class TestAutoMentionStateMachine(unittest.TestCase):
             self.assertEqual(reason2, "auto_inject")
 
 
+class TestPolicyTargetsForNewWorkspace(unittest.TestCase):
+    def test_new_workspace_uses_revision_zero_and_all_plugins_not_fallback_old_project(self):
+        from bridge_desktop.island_ui import (
+            _loaded_plugin_keys,
+            _policy_needs_auto_allow,
+            resolve_project_policy_targets,
+        )
+
+        dash = {
+            "service": {"state": "ready"},
+            "capabilities": {"command": True},
+            "connections": [{"id": "conn_a"}, {"id": "conn_b"}],
+            "plugins": [
+                {"permissionKey": "machine"},
+                {"permissionKey": "machine_ops"},
+                {"permissionKey": "web"},
+            ],
+            "projects": [
+                {"id": "old-ws", "path": "D:\\Old", "isDefault": False},
+                {"id": "project1", "path": "D:\\New", "isDefault": True},
+            ],
+            "policies": [
+                {
+                    "projectId": "old-ws",
+                    "revision": 4,
+                    "policy": {
+                        "connectionId": "conn_a",
+                        "read": "allow",
+                        "write": "allow",
+                        "delete": "allow",
+                        "push": "allow",
+                        "power": "allow",
+                        "command": "allow",
+                        "commandAllowPrefixes": [],
+                        "tasks": {},
+                        "plugins": {"machine": "allow", "machine_ops": "allow", "web": "allow"},
+                    },
+                }
+            ],
+        }
+        p1_targets = resolve_project_policy_targets(dash, "project1")
+        self.assertEqual(len(p1_targets), 2)
+        self.assertTrue(all(t["projectId"] == "project1" and t["revision"] == 0 for t in p1_targets))
+        self.assertEqual(p1_targets[0]["policy"]["plugins"]["machine"], "deny")
+        self.assertEqual(p1_targets[0]["policy"]["plugins"]["machine_ops"], "deny")
+        self.assertTrue(_policy_needs_auto_allow(p1_targets[0], _loaded_plugin_keys(dash), has_command=True))
+
+        all_targets = resolve_project_policy_targets(dash, None)
+        self.assertEqual(len(all_targets), 4)  # 2 projects x 2 connections
+        old_a = next(t for t in all_targets if t["projectId"] == "old-ws" and t["connectionId"] == "conn_a")
+        self.assertEqual(old_a["revision"], 4)
+        self.assertFalse(_policy_needs_auto_allow(old_a, _loaded_plugin_keys(dash), has_command=True))
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
