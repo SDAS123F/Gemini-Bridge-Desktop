@@ -2,7 +2,7 @@
 
 [English Overview](#english-overview) | [中文说明](#中文说明)
 
-> **Standalone Windows Dynamic Island companion** for the official **Google Gemini Desktop App (`Gemini.exe`)** — currently at **`v0.1.1`** (MIT License).
+> **Standalone Windows Dynamic Island companion** for the official **Google Gemini Desktop App (`Gemini.exe`)** — currently at **`v0.1.2`** (MIT License).
 >
 > Derived from our web enhanced edition [SDAS123F/Gemini-Bridge](https://github.com/SDAS123F/Gemini-Bridge), whose underlying local MCP bridge architecture was originally created by [Sword-New-New/Gemini-Bridge](https://github.com/Sword-New-New/Gemini-Bridge) (`v0.1.6`, MIT). Maintained and updated independently from the browser extension while sharing the exact same local MCP service and memory vault.
 
@@ -34,7 +34,7 @@
 <a id="中文说明"></a>
 ## 中文说明
 
-面向 **Google Gemini 官方 Windows 桌面端（`Gemini.exe`）** 的独立随动「桌面灵动岛」伴侣，当前版本 `v0.1.1`。
+面向 **Google Gemini 官方 Windows 桌面端（`Gemini.exe`）** 的独立随动「桌面灵动岛」伴侣，当前版本 `v0.1.2`。
 
 ### 开源继承与致谢
 - **最底层开源项目**：[Sword-New-New/Gemini-Bridge](https://github.com/Sword-New-New/Gemini-Bridge)（`v0.1.6`，MIT License）——非常感谢原作者搭好的本地 MCP 桥接架构与本机审批控制协议。
@@ -46,6 +46,10 @@
 ---
 
 ## 更新记录
+
+### `v0.1.2`
+- **修复双击 `启动桌面灵动岛.bat` 闪退（Exit code 255）**：将 `启动桌面灵动岛.bat` 转为标准 Windows `CRLF`（UTF-8 无 BOM），并新增 `.gitattributes` 锁定 `*.bat` / `*.cmd` 换行符及单测守卫，彻底解决 `chcp 65001` 搭配 `LF` 换行符导致 `cmd.exe` 解析截断报错的问题。
+- **修复运行一段时间后「Python 未响应」卡死死锁**：将 `island_ui.py` 跨线程调度重构为线程安全无阻塞的 `queue.SimpleQueue` + Tk 主线程定时消费 `_drain_ui_queue()`（并顺带修复 6 处 `except` 异步闭包变量绑定），同时将 `auto_mention.py` 中所有 `_on_state_change` 回调移出 `_lock` 锁外触发，彻底根除后台守望线程与 Tk 主线程之间的 AB-BA 死锁。
 
 ### `v0.1.1`
 - **点「⚡ 贴 @」不再覆盖剪贴板**：点击顶栏 **`⚡ 贴 @`**、抽屉 **`⚡ 唤醒 @`**、全局热键 `Alt + Shift + G` 或托盘菜单时，改由 Win32 `SendInput(KEYEVENTF_UNICODE)` 直接写入 Gemini 输入框，**完全保留你原本复制的文本/图片/文件**，也不会污染 `Win + V` 剪贴板历史，且不受中文输入法状态干扰。

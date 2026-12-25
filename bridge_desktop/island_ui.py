@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import queue
 import threading
 import time
 import tkinter as tk
@@ -383,6 +384,7 @@ class DesktopIslandApp:
         self._last_geometry: tuple[int, int, int, int] | None = None
         self._visible: bool = False
         self._closing: bool = False
+        self._ui_queue: queue.SimpleQueue[Any] = queue.SimpleQueue()
         self._seen_approval_ids: set[str] = set()
         self._auto_approved_count: int = 0
         self._last_auto_policy_sync_at: float = 0.0
@@ -481,12 +483,30 @@ class DesktopIslandApp:
         }
 
     def _schedule(self, fn) -> None:
+        """线程安全地将回调投递到主线程队列，绝不从后台线程直接调用 Tk root.after 避免与锁发生 AB-BA 死锁。"""
         if self._closing:
             return
         try:
-            self.root.after(0, fn)
+            self._ui_queue.put_nowait(fn)
         except Exception:
             pass
+
+    def _drain_ui_queue(self) -> None:
+        if self._closing:
+            return
+        processed = 0
+        while not self._closing and processed < 64:
+            try:
+                fn = self._ui_queue.get_nowait()
+            except queue.Empty:
+                break
+            processed += 1
+            try:
+                fn()
+            except Exception:
+                pass
+        if not self._closing:
+            self.root.after(25, self._drain_ui_queue)
 
     def _own_hwnds(self) -> set[int]:
         out: set[int] = set()
@@ -860,7 +880,7 @@ class DesktopIslandApp:
             self.show_toast("已关闭自动添加 @", "ok")
             return
         if self._auto_mention is not None:
-            chat_key = self._auto_mention.state.current_chat_key
+            chat_key = self._auto_mention.get_current_chat_key()
             if chat_key:
                 now_on, _ = self._auto_mention.toggle_current_chat()
                 self._update_bar_visuals()
@@ -885,7 +905,8 @@ class DesktopIslandApp:
                 label = "记忆文件夹" if kind == "memory" else "检查点文件夹"
                 self._schedule(lambda: self.show_toast(f"已打开{label}", "ok"))
             except Exception as exc:
-                self._schedule(lambda: self.show_toast(f"打开目录失败：{exc}", "danger", 3.5))
+                err_msg = str(exc)
+                self._schedule(lambda m=err_msg: self.show_toast(f"打开目录失败：{m}", "danger", 3.5))
 
         threading.Thread(target=_worker, daemon=True).start()
 
@@ -1330,7 +1351,8 @@ class DesktopIslandApp:
                 msg = "已拒绝该操作" if decision == "deny" else "已批准并放行"
                 self._schedule(lambda: (self.show_toast(msg, "ok"), self._trigger_poll_now()))
             except Exception as exc:
-                self._schedule(lambda: self.show_toast(f"审批提交失败：{exc}", "danger", 3.5))
+                err_msg = str(exc)
+                self._schedule(lambda m=err_msg: self.show_toast(f"审批提交失败：{m}", "danger", 3.5))
 
         threading.Thread(target=_worker, daemon=True).start()
 
@@ -1920,7 +1942,8 @@ class DesktopIslandApp:
                 self.client.stop_call(call_id)
                 self._schedule(lambda: (self.show_toast("已发送中止请求", "warn"), self._trigger_poll_now()))
             except Exception as exc:
-                self._schedule(lambda: self.show_toast(f"中止失败：{exc}", "danger", 3.5))
+                err_msg = str(exc)
+                self._schedule(lambda m=err_msg: self.show_toast(f"中止失败：{m}", "danger", 3.5))
 
         threading.Thread(target=_worker, daemon=True).start()
 
@@ -1930,7 +1953,8 @@ class DesktopIslandApp:
                 self.client.refresh_tunnel()
                 self._schedule(lambda: self.show_toast("Tailscale 隧道已重新连接", "ok"))
             except Exception as exc:
-                self._schedule(lambda: self.show_toast(f"隧道重连失败：{exc}", "danger", 3.5))
+                err_msg = str(exc)
+                self._schedule(lambda m=err_msg: self.show_toast(f"隧道重连失败：{m}", "danger", 3.5))
 
         threading.Thread(target=_worker, daemon=True).start()
 
@@ -2484,7 +2508,8 @@ class DesktopIslandApp:
                 self.client.set_preferences(autoMemoryAnchor=value)
                 self._schedule(lambda: (self.show_toast(f"自动防失忆已{'开启' if value else '关闭'}", "ok"), self._trigger_poll_now()))
             except Exception as exc:
-                self._schedule(lambda: self.show_toast(f"切换失败：{exc}", "danger", 3.5))
+                err_msg = str(exc)
+                self._schedule(lambda m=err_msg: self.show_toast(f"切换失败：{m}", "danger", 3.5))
 
         threading.Thread(target=_worker, daemon=True).start()
 
@@ -2503,7 +2528,8 @@ class DesktopIslandApp:
                     )
                 )
             except Exception as exc:
-                self._schedule(lambda: self.show_toast(f"更改位置失败：{exc}", "danger", 4.0))
+                err_msg = str(exc)
+                self._schedule(lambda m=err_msg: self.show_toast(f"更改位置失败：{m}", "danger", 4.0))
 
         threading.Thread(target=_worker, daemon=True).start()
 
@@ -3096,6 +3122,7 @@ class DesktopIslandApp:
         self._tick_dock(force=True)
         self._trigger_poll_now()
         self.show_toast("桌面灵动岛已就绪（点「贴底」可切换贴顶/悬浮）", "ok", 3.2)
+        self.root.after(25, self._drain_ui_queue)
         self.root.after(180, self._schedule_loops)
         self.root.after(1200, self._schedule_poll_loop)
         self.root.after(4500, self._schedule_update_check_loop)

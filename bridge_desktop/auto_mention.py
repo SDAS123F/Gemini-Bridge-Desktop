@@ -539,37 +539,54 @@ class AutoMentionWatcher:
             self._thread = None
 
     def mark_manual_mention(self) -> None:
+        changed = False
         with self._lock:
             self.state.mark_manual_mention()
-            self._notify_if_changed()
+            changed = self._check_changed_locked()
+        if changed:
+            self._fire_state_change()
 
     def toggle_current_chat(self) -> tuple[bool, str]:
         """切换当前对话的自动续挂状态，返回 (now_activated, chat_key)。"""
+        changed = False
+        result: tuple[bool, str] = (False, "")
         with self._lock:
             k = self.state.current_chat_key
             if not k:
                 return False, ""
             if self.state.is_chat_activated(k):
                 self.state.deactivate_chat(k)
-                self._notify_if_changed()
-                return False, k
-            self.state.activate_chat(k)
-            self._notify_if_changed()
-            return True, k
+                changed = self._check_changed_locked()
+                result = (False, k)
+            else:
+                self.state.activate_chat(k)
+                changed = self._check_changed_locked()
+                result = (True, k)
+        if changed:
+            self._fire_state_change()
+        return result
 
     def is_current_chat_activated(self) -> bool:
         with self._lock:
             return self.state.is_chat_activated()
 
-    def _notify_if_changed(self) -> None:
+    def get_current_chat_key(self) -> str:
+        with self._lock:
+            return self.state.current_chat_key
+
+    def _check_changed_locked(self) -> bool:
         sig = (self.state.current_chat_key, self.state.is_chat_activated())
         if sig != self._last_ui_sig:
             self._last_ui_sig = sig
-            if self._on_state_change:
-                try:
-                    self._on_state_change()
-                except Exception:
-                    pass
+            return True
+        return False
+
+    def _fire_state_change(self) -> None:
+        if self._on_state_change:
+            try:
+                self._on_state_change()
+            except Exception:
+                pass
 
     def _run(self) -> None:
         probe = WindowsUIAProbe()
@@ -595,6 +612,7 @@ class AutoMentionWatcher:
                     continue
 
                 snap = probe.probe(hwnd, connector_name)
+                changed = False
                 with self._lock:
                     should_inject, _reason = self.state.evaluate(
                         snap,
@@ -605,7 +623,9 @@ class AutoMentionWatcher:
                         has_pending_approvals=has_approvals,
                         connector_name=connector_name,
                     )
-                    self._notify_if_changed()
+                    changed = self._check_changed_locked()
+                if changed:
+                    self._fire_state_change()
 
                 if should_inject:
                     _wait_modifiers_released(0.2)

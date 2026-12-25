@@ -251,7 +251,7 @@ class TestBridgeClientAndHelpers(unittest.TestCase):
         )
 
     def test_ui_helpers(self):
-        self.assertEqual(__version__, "0.1.1")
+        self.assertEqual(__version__, "0.1.2")
         self.assertEqual(resolve_palette("light")["dark"], False)
         self.assertEqual(resolve_palette("dark")["dark"], True)
         self.assertEqual(format_approval_risk({"action": "machine_write"})[1], "danger")
@@ -781,6 +781,99 @@ class TestPolicyTargetsForNewWorkspace(unittest.TestCase):
         old_a = next(t for t in all_targets if t["projectId"] == "old-ws" and t["connectionId"] == "conn_a")
         self.assertEqual(old_a["revision"], 4)
         self.assertFalse(_policy_needs_auto_allow(old_a, _loaded_plugin_keys(dash), has_command=True))
+
+
+class TestLauncherAndThreadSafety(unittest.TestCase):
+    def test_bat_launcher_uses_crlf_and_no_bom(self):
+        repo_root = Path(__file__).resolve().parent.parent
+        bat_path = repo_root / "启动桌面灵动岛.bat"
+        raw = bat_path.read_bytes()
+        self.assertFalse(raw.startswith(b"\xef\xbb\xbf"), "批处理文件不得包含 UTF-8 BOM")
+        self.assertIn(b"\r\n", raw, "批处理文件必须使用 CRLF 换行符以兼容 cmd.exe + chcp 65001")
+        self.assertNotIn(b"\n", raw.replace(b"\r\n", b""), "批处理文件不得混入裸 LF 换行符")
+        gitattributes = (repo_root / ".gitattributes").read_text(encoding="utf-8")
+        self.assertIn("*.bat text eol=crlf", gitattributes)
+
+    def test_auto_mention_watcher_no_ab_ba_deadlock_under_concurrency(self):
+        import queue as _queue
+        import threading as _threading
+        from bridge_desktop.auto_mention import AutoMentionWatcher, ComposerSnapshot
+
+        with tempfile.TemporaryDirectory() as td:
+            ui_q: _queue.SimpleQueue = _queue.SimpleQueue()
+            watcher_ref: list[AutoMentionWatcher] = []
+            errors: list[Exception] = []
+
+            def on_change():
+                # 模拟回调内再次访问 watcher 状态（若在锁内回调会立刻死锁）
+                try:
+                    w = watcher_ref[0]
+                    _ = w.is_current_chat_activated()
+                    _ = w.get_current_chat_key()
+                    ui_q.put_nowait(lambda: w.is_current_chat_activated())
+                except Exception as exc:
+                    errors.append(exc)
+
+            watcher = AutoMentionWatcher(
+                store_path=Path(td) / "activated.json",
+                get_context=lambda: {},
+                on_state_change=on_change,
+            )
+            watcher_ref.append(watcher)
+
+            def worker(tid: int):
+                try:
+                    for i in range(60):
+                        snap = ComposerSnapshot(
+                            available=True,
+                            chat_key=f"https://gemini.google.com/app/chat_{tid}_{i % 5}",
+                            editor_found=True,
+                            editor_focused=True,
+                            editor_blank=True,
+                        )
+                        changed = False
+                        with watcher._lock:
+                            watcher.state.evaluate(
+                                snap,
+                                enabled=True,
+                                all_chats=False,
+                                is_foreground=True,
+                                has_active_calls=False,
+                                has_pending_approvals=False,
+                                connector_name="Gemini Bridge",
+                                now=float(i),
+                            )
+                            changed = watcher._check_changed_locked()
+                        if changed:
+                            watcher._fire_state_change()
+                        if i % 3 == 0:
+                            watcher.mark_manual_mention()
+                        elif i % 3 == 1:
+                            watcher.toggle_current_chat()
+                        else:
+                            _ = watcher.is_current_chat_activated()
+                except Exception as exc:
+                    errors.append(exc)
+
+            threads = [_threading.Thread(target=worker, args=(k,)) for k in range(4)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join(timeout=5.0)
+                self.assertFalse(t.is_alive(), "检测到 AutoMentionWatcher 并发死锁")
+
+            # 主线程消费全部入队回调
+            drained = 0
+            while True:
+                try:
+                    fn = ui_q.get_nowait()
+                except _queue.Empty:
+                    break
+                fn()
+                drained += 1
+
+            self.assertEqual(errors, [])
+            self.assertGreater(drained, 0)
 
 
 if __name__ == "__main__":
