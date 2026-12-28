@@ -251,7 +251,7 @@ class TestBridgeClientAndHelpers(unittest.TestCase):
         )
 
     def test_ui_helpers(self):
-        self.assertEqual(__version__, "0.1.2")
+        self.assertEqual(__version__, "0.1.3")
         self.assertEqual(resolve_palette("light")["dark"], False)
         self.assertEqual(resolve_palette("dark")["dark"], True)
         self.assertEqual(format_approval_risk({"action": "machine_write"})[1], "danger")
@@ -326,7 +326,7 @@ class TestBridgeClientAndHelpers(unittest.TestCase):
                 }
                 app.activities = [{"id": "a1", "action": "machine_read", "status": "succeeded", "summary": "ok", "estTokens": 120}]
                 app.show_toast("测试提示", "ok", 2.0)
-                for tab in ("context", "records", "permissions", "memory", "settings"):
+                for tab in ("context", "records", "permissions", "memory", "workspace", "settings"):
                     app.active_drawer = tab
                     app._render_popup(force=True)
                 app.active_drawer = "context"
@@ -874,6 +874,22 @@ class TestLauncherAndThreadSafety(unittest.TestCase):
 
             self.assertEqual(errors, [])
             self.assertGreater(drained, 0)
+
+
+class TestWorkspacePickerHelpers(unittest.TestCase):
+    def test_workspace_kickoff_prompt_prioritizes_workspace_and_allows_external(self):
+        from bridge_desktop.prompts import build_workspace_kickoff_prompt
+        from bridge_desktop.island_ui import DesktopIslandApp
+
+        prompt = build_workspace_kickoff_prompt("Gemini Bridge", "rp1", "D:\\rp1")
+        self.assertTrue(prompt.startswith("@Gemini Bridge "))
+        self.assertIn("rp1", prompt)
+        self.assertIn("D:\\rp1", prompt)
+        self.assertIn("优先", prompt)
+        self.assertIn("工作区以外", prompt)
+
+        self.assertEqual(DesktopIslandApp._workspace_display_name({"id": "project-abc", "path": "D:\\项目\\rp1"}), "rp1")
+        self.assertEqual(DesktopIslandApp._workspace_display_name({"id": "demo", "path": ""}), "demo")
 
 
 if __name__ == "__main__":

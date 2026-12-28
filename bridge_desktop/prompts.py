@@ -44,3 +44,16 @@ def build_memory_recall_prompt(connector_name: str) -> str:
         f"{prefix}请先调用 `machine_memory_recall` 检索本机长期记忆库里的项目约定、关键路径与历史结论，"
         "用 3~5 条要点确认你已记住当前上下文。"
     )
+
+
+def build_workspace_kickoff_prompt(connector_name: str, workspace_name: str, workspace_path: str) -> str:
+    """构造 Antigravity 风格的工作区开局提示词：优先处理选定工作区，同时保留全机可见。"""
+    prefix = mention_prefix(connector_name)
+    disp = (workspace_name or "workspace").strip()
+    path = (workspace_path or disp).strip()
+    return (
+        f"{prefix}当前优先工作区：{disp}（`{path}`）。"
+        "请优先在这个工作区内查找、读写与执行操作；"
+        "同时保留全机访问能力，必要时或我明确指定路径时也可以查看和处理工作区以外的内容。\n\n"
+        "请先确认已进入该工作区，再等待我的任务指令。"
+    )

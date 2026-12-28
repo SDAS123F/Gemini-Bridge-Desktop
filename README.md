@@ -2,7 +2,7 @@
 
 [English Overview](#english-overview) | [中文说明](#中文说明)
 
-> **Standalone Windows Dynamic Island companion** for the official **Google Gemini Desktop App (`Gemini.exe`)** — currently at **`v0.1.2`** (MIT License).
+> **Standalone Windows Dynamic Island companion** for the official **Google Gemini Desktop App (`Gemini.exe`)** — currently at **`v0.1.3`** (MIT License).
 >
 > Derived from our web enhanced edition [SDAS123F/Gemini-Bridge](https://github.com/SDAS123F/Gemini-Bridge), whose underlying local MCP bridge architecture was originally created by [Sword-New-New/Gemini-Bridge](https://github.com/Sword-New-New/Gemini-Bridge) (`v0.1.6`, MIT). Maintained and updated independently from the browser extension while sharing the exact same local MCP service and memory vault.
 
@@ -34,7 +34,7 @@
 <a id="中文说明"></a>
 ## 中文说明
 
-面向 **Google Gemini 官方 Windows 桌面端（`Gemini.exe`）** 的独立随动「桌面灵动岛」伴侣，当前版本 `v0.1.2`。
+面向 **Google Gemini 官方 Windows 桌面端（`Gemini.exe`）** 的独立随动「桌面灵动岛」伴侣，当前版本 `v0.1.3`。
 
 ### 开源继承与致谢
 - **最底层开源项目**：[Sword-New-New/Gemini-Bridge](https://github.com/Sword-New-New/Gemini-Bridge)（`v0.1.6`，MIT License）——非常感谢原作者搭好的本地 MCP 桥接架构与本机审批控制协议。
@@ -46,6 +46,10 @@
 ---
 
 ## 更新记录
+
+### `v0.1.3`
+- **Antigravity 风格「工作区」选择器（优先当前工作区 · 保留全机可见）**：灵动岛顶栏新增 **`工作区`** 按钮（与网页端共用同一份 `projects.json`），展开抽屉可按目录名查看全部工作区，支持一键 **`设为优先`**、**`⚡ 填入当前`**、**`🚀 新对话`**（自动 `Ctrl+Shift+O` 新开对话并填入工作区优先说明，绝不自动按回车）及 **`📂` 打开目录**。
+- **内置「＋ 添加工作区」原生浏览表单**：支持直接在桌面灵动岛内填写或点击「浏览…」选择本地文件夹添加工作区并自动设为优先（兼容老后端无缝降级；开启「⚡ 完全自动审批模式」时自动放行新工作区权限）。
 
 ### `v0.1.2`
 - **修复双击 `启动桌面灵动岛.bat` 闪退（Exit code 255）**：将 `启动桌面灵动岛.bat` 转为标准 Windows `CRLF`（UTF-8 无 BOM），并新增 `.gitattributes` 锁定 `*.bat` / `*.cmd` 换行符及单测守卫，彻底解决 `chcp 65001` 搭配 `LF` 换行符导致 `cmd.exe` 解析截断报错的问题。

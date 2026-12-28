@@ -186,3 +186,12 @@ class BridgeClient:
 
     def remove_workspace(self, project_id: str) -> dict[str, Any]:
         return self.request("projects.remove", projectId=project_id)
+
+    def set_default_workspace(self, project_id: str, *, fallback_path: str = "") -> dict[str, Any]:
+        """切换后端默认优先工作区；若后端较旧不支持 projects.set_default，自动降级走 projects.add(makeDefault=True)。"""
+        try:
+            return self.request("projects.set_default", projectId=project_id)
+        except BridgeClientError as exc:
+            if exc.code == "unsupported" and fallback_path:
+                return self.add_workspace(fallback_path, name=project_id, make_default=True)
+            raise
