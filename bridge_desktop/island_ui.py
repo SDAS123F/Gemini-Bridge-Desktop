@@ -11,14 +11,27 @@ from typing import Any
 import webbrowser
 
 from . import __version__
-from .auto_mention import AutoMentionWatcher
+from .auto_mention import AutoMentionWatcher, ensure_gemini_task_mode
 from .bridge_client import BridgeClient, BridgeClientError
 from .browser_helper import (
     browser_profile_dir,
     clear_isolated_browser_state,
+    get_cursor_trace_enabled,
     get_isolated_browser_info,
     import_cookies_to_isolated_browser,
     open_isolated_browser,
+    set_cursor_trace_enabled,
+)
+from .subagent_helper import (
+    build_review_prompt as build_subagent_review_prompt,
+    build_worker_prompt as build_subagent_worker_prompt,
+    claim_subagent_task,
+    clear_finished_subagent_tasks,
+    delete_subagent_task,
+    enqueue_subagent_task,
+    get_subagent_settings,
+    list_subagent_tasks,
+    set_subagent_settings,
 )
 from .config import bridge_state_dir, desktop_config_dir, load_config, save_config
 from .memory_store import (
@@ -352,7 +365,7 @@ def auto_approve_pending_items(
 class DesktopIslandApp:
     """独立桌面灵动岛主控制器（Tk 主线程渲染 + 后台守护线程轮询）。"""
 
-    BAR_WIDTH = 640
+    BAR_WIDTH = 708
     BAR_HEIGHT = 46
     POPUP_WIDTH = 462
 
@@ -419,6 +432,13 @@ class DesktopIslandApp:
         self._ws_add_path: str = ""
         self._ws_add_name: str = ""
         self._ws_switching_id: str = ""
+        self._sa_tasks: list[dict[str, Any]] = []
+        self._sa_counts: dict[str, int] = {"pending": 0, "running": 0, "done": 0, "failed": 0, "total": 0}
+        self._sa_settings: dict[str, bool] = {"orchestratorEnabled": False, "delegateBrowser": True, "delegateHeavy": True}
+        self._sa_adding: bool = False
+        self._sa_add_title: str = ""
+        self._sa_add_inst: str = ""
+        self._sa_last_read: float = 0.0
 
         # 构建 Tk 主窗口（胶囊灵动岛）
         self.root = tk.Tk()
@@ -658,7 +678,10 @@ class DesktopIslandApp:
         mem_btn.pack(side="left", padx=(0, 4))
 
         ws_btn = self._make_btn(mid, "工作区", lambda: self.toggle_drawer("workspace"), padx=7, pady=3)
-        ws_btn.pack(side="left")
+        ws_btn.pack(side="left", padx=(0, 4))
+
+        sa_btn = self._make_btn(mid, "子代理", lambda: self.toggle_drawer("subagent"), padx=7, pady=3)
+        sa_btn.pack(side="left")
 
         # 右侧功能按钮
         right = tk.Frame(shell, bg=p["surface"])
@@ -700,6 +723,7 @@ class DesktopIslandApp:
             "ctx_btn": ctx_btn,
             "mem_btn": mem_btn,
             "ws_btn": ws_btn,
+            "sa_btn": sa_btn,
             "rec_btn": rec_btn,
             "perm_btn": perm_btn,
             "update_btn": update_btn,
@@ -1148,10 +1172,18 @@ class DesktopIslandApp:
                 upd_btn.pack_forget()
 
         # 高亮当前打开的抽屉按钮（上下文水位随负载变色；全自动模式未展开时以绿色胶囊提示）
+        self._refresh_subagent_cache(force=False)
+        sa_pending = int(self._sa_counts.get("pending") or 0)
+        sa_done = int(self._sa_counts.get("done") or 0) + int(self._sa_counts.get("failed") or 0)
+        sa_badge_n = sa_pending + sa_done
+        sa_orch_on = bool(self._sa_settings.get("orchestratorEnabled"))
+        sa_btn = w["sa_btn"]
+        sa_btn.configure(text=f"子代理 {sa_badge_n}" if sa_badge_n > 0 else ("子代理·主" if sa_orch_on else "子代理"))
         for key, tab_id in (
             ("ctx_btn", "context"),
             ("mem_btn", "memory"),
             ("ws_btn", "workspace"),
+            ("sa_btn", "subagent"),
             ("rec_btn", "records"),
             ("perm_btn", "permissions"),
             ("set_btn", "settings"),
@@ -1160,6 +1192,10 @@ class DesktopIslandApp:
             active = self.active_drawer == tab_id
             if active:
                 bg, fg = p["accent_soft"], p["accent"]
+            elif key == "sa_btn" and sa_pending > 0:
+                bg, fg = p["warn_soft"], p["warn"]
+            elif key == "sa_btn" and (sa_done > 0 or sa_orch_on):
+                bg, fg = p["ok_soft"], p["ok"]
             elif key == "ctx_btn":
                 if cm["level"] == "danger":
                     bg, fg = p["danger_soft"], p["danger"]
@@ -1207,6 +1243,10 @@ class DesktopIslandApp:
                 projs = (self.dashboard or {}).get("projects") or []
                 psig = ",".join(f"{x.get('id')}:{int(bool(x.get('isDefault')))}" for x in projs)
                 return f"drawer:ws:{psig}:{int(self._ws_adding)}:{self._ws_switching_id}:{int(toast_active)}:{self._toast_text}"
+            if self.active_drawer == "subagent":
+                ssig = ",".join(f"{x.get('id')}:{x.get('status')}:{int(float(x.get('updatedAt') or 0))}" for x in self._sa_tasks[:12])
+                osig = f"{int(bool(self._sa_settings.get('orchestratorEnabled')))}:{int(bool(self._sa_settings.get('delegateBrowser', True)))}:{int(bool(self._sa_settings.get('delegateHeavy', True)))}"
+                return f"drawer:sa:{osig}:{ssig}:{int(self._sa_adding)}:{int(toast_active)}:{self._toast_text}"
             if self.active_drawer == "settings":
                 upd_sig = f"{int(self._update_checking)}:{int(self._update_applying)}:{self._update_info.get('latestVersion')}:{int(bool(self._update_info.get('hasUpdate')))}:{self._update_info.get('error')}"
                 return f"drawer:settings:{upd_sig}:{int(toast_active)}:{self._toast_text}"
@@ -1229,6 +1269,7 @@ class DesktopIslandApp:
         if not force and not self.approvals and (
             self.active_drawer in ("settings", "memory")
             or (self.active_drawer == "workspace" and self._ws_adding)
+            or (self.active_drawer == "subagent" and self._sa_adding)
             or (self.active_drawer == "context" and self._ctx_picker_mode is not None)
         ):
             return
@@ -1270,6 +1311,8 @@ class DesktopIslandApp:
             self._render_memory_drawer(outer)
         elif self.active_drawer == "workspace":
             self._render_workspace_drawer(outer)
+        elif self.active_drawer == "subagent":
+            self._render_subagent_drawer(outer)
         elif self.active_drawer == "settings":
             self._render_settings_drawer(outer)
 
@@ -2646,6 +2689,297 @@ class DesktopIslandApp:
 
         threading.Thread(target=_worker, daemon=True).start()
 
+    def _refresh_subagent_cache(self, *, force: bool = False) -> None:
+        now = time.time()
+        if not force and (now - self._sa_last_read) < 1.2:
+            return
+        self._sa_last_read = now
+        try:
+            res = list_subagent_tasks(self.client.state_dir, limit=20)
+            self._sa_tasks = list(res.get("tasks") or [])
+            self._sa_counts = dict(res.get("counts") or {})
+            self._sa_settings = get_subagent_settings(self.client.state_dir)
+        except Exception:
+            pass
+
+    def _inject_subagent_prompt(
+        self,
+        text: str,
+        *,
+        new_chat: bool,
+        toast_ok: str,
+        switch_task_mode: bool = False,
+    ) -> None:
+        hwnd = self.gemini_state.hwnd if self.gemini_state.found else None
+        if not hwnd:
+            self.show_toast("未检测到 Gemini 桌面端窗口，已改为复制到剪贴板", "warn", 3.4)
+            try:
+                self.root.clipboard_clear()
+                self.root.clipboard_append(text)
+            except Exception:
+                pass
+            return
+        self.active_drawer = None
+        self._render_popup(force=True)
+
+        def _worker() -> None:
+            ok = False
+            msg = ""
+            switched_task = False
+            try:
+                if switch_task_mode and not new_chat:
+                    sw_ok, sw_reason = ensure_gemini_task_mode(int(hwnd))
+                    switched_task = bool(sw_ok and sw_reason == "switched")
+                ok, msg = focus_and_paste_into_gemini(
+                    text,
+                    int(hwnd),
+                    paste=True,
+                    new_chat=new_chat,
+                    use_clipboard=True,
+                )
+                if ok and switch_task_mode and new_chat:
+                    time.sleep(0.35)
+                    sw_ok, sw_reason = ensure_gemini_task_mode(int(hwnd))
+                    switched_task = bool(sw_ok and sw_reason == "switched")
+            except Exception as exc:
+                ok = False
+                msg = str(exc)
+            if ok:
+                final_toast = (
+                    f"已切到 Task 模式 · {toast_ok}" if switched_task else toast_ok
+                )
+                self._schedule(lambda m=final_toast: self.show_toast(m, "ok", 3.6))
+            else:
+                self._schedule(lambda m=msg: self.show_toast(f"填入失败：{m or '请先点击 Gemini 输入框再重试'}", "warn", 3.6))
+
+        threading.Thread(target=_worker, name="bridge-desktop-subagent-fill", daemon=True).start()
+
+    def _render_subagent_drawer(self, parent: tk.Frame) -> None:
+        p = self.palette
+        self._refresh_subagent_cache(force=True)
+        counts = self._sa_counts
+        tasks = self._sa_tasks
+        conn_name = str(self.cfg.get("connectorName") or "Gemini Bridge")
+
+        head = tk.Frame(parent, bg=p["surface"])
+        head.pack(fill="x", pady=(0, 5))
+        tk.Label(
+            head,
+            text="子代理队列（Neon ↔ Helium）",
+            bg=p["surface"],
+            fg=p["ink"],
+            font=("Microsoft YaHei UI", 10, "bold"),
+        ).pack(side="left")
+        self._make_btn(head, "✕", lambda: self.toggle_drawer("subagent"), padx=6, pady=1, font_size=8).pack(side="right")
+
+        cfg = self._sa_settings
+        orch_on = bool(cfg.get("orchestratorEnabled"))
+        br_on = bool(cfg.get("delegateBrowser", True))
+        hv_on = bool(cfg.get("delegateHeavy", True))
+
+        def _toggle_sa_cfg(patch: dict[str, bool]) -> None:
+            try:
+                self._sa_settings = set_subagent_settings(self.client.state_dir, patch)
+                on_now = bool(self._sa_settings.get("orchestratorEnabled"))
+                if "orchestratorEnabled" in patch:
+                    self.show_toast(
+                        "已开启主代理编排模式：Neon 会自觉把执行活派给 Helium（双端实时互通）"
+                        if on_now
+                        else "已关闭主代理编排模式：恢复单窗直接执行",
+                        "ok",
+                        3.2,
+                    )
+                self._update_bar_visuals()
+                self._render_popup(force=True)
+            except Exception as exc:
+                self.show_toast(f"保存编排设置失败：{exc}", "danger", 3.6)
+
+        mode_bar = tk.Frame(parent, bg=p["ok_soft"] if orch_on else p["surface_alt"], padx=8, pady=6)
+        mode_bar.pack(fill="x", pady=(0, 6))
+        mrow = tk.Frame(mode_bar, bg=p["ok_soft"] if orch_on else p["surface_alt"])
+        mrow.pack(fill="x")
+        self._make_btn(
+            mrow,
+            "🧭 主代理模式：开" if orch_on else "🧭 主代理模式：关",
+            lambda: _toggle_sa_cfg({"orchestratorEnabled": not orch_on}),
+            tone="ok" if orch_on else "primary",
+            padx=7,
+            pady=2,
+            font_size=8,
+            bold=True,
+        ).pack(side="left", padx=(0, 5))
+        self._make_btn(
+            mrow,
+            "🌐 浏览器派 Helium" if br_on else "🌐 浏览器自己做",
+            lambda: _toggle_sa_cfg({"delegateBrowser": not br_on}),
+            tone="primary" if (orch_on and br_on) else "ghost",
+            padx=6,
+            pady=2,
+            font_size=8,
+        ).pack(side="left", padx=(0, 4))
+        self._make_btn(
+            mrow,
+            "⚙ 重活派 Helium" if hv_on else "⚙ 重活自己做",
+            lambda: _toggle_sa_cfg({"delegateHeavy": not hv_on}),
+            tone="primary" if (orch_on and hv_on) else "ghost",
+            padx=6,
+            pady=2,
+            font_size=8,
+        ).pack(side="left")
+        tk.Label(
+            mode_bar,
+            text=(
+                "已开启：Neon 调工具时自动收到路由提示，自觉派单给 Helium（执行子代理自带防套娃保护）。"
+                if orch_on
+                else "平时单窗建议关闭；双开 Neon + Helium 时打开，让主代理自觉把执行活派出去。"
+            ),
+            bg=p["ok_soft"] if orch_on else p["surface_alt"],
+            fg=p["muted"],
+            font=("Microsoft YaHei UI", 7),
+            wraplength=420,
+            justify="left",
+            anchor="w",
+        ).pack(fill="x", pady=(4, 0))
+
+        meta_bar = tk.Frame(parent, bg=p["surface_alt"], padx=8, pady=5)
+        meta_bar.pack(fill="x", pady=(0, 6))
+        tk.Label(
+            meta_bar,
+            text=(
+                f"待接单 {counts.get('pending', 0)} · 执行中 {counts.get('running', 0)} · "
+                f"待验收 {counts.get('done', 0) + counts.get('failed', 0)} · 由你按 Enter 发送"
+            ),
+            bg=p["surface_alt"],
+            fg=p["muted"],
+            font=("Microsoft YaHei UI", 8),
+        ).pack(side="left")
+
+        if self._sa_adding:
+            form = tk.Frame(parent, bg=p["surface_alt"], padx=8, pady=7)
+            form.pack(fill="x", pady=(0, 6))
+            tk.Label(form, text="手动派单给 Helium 执行", bg=p["surface_alt"], fg=p["ink"], font=("Microsoft YaHei UI", 8, "bold")).pack(anchor="w", pady=(0, 4))
+            title_var = tk.StringVar(value=self._sa_add_title)
+            e_title = tk.Entry(form, textvariable=title_var, bg=p["surface"], fg=p["ink"], insertbackground=p["ink"], relief="solid", bd=1, font=("Microsoft YaHei UI", 8))
+            e_title.pack(fill="x", pady=(0, 4))
+            t_inst = tk.Text(form, height=3, bg=p["surface"], fg=p["ink"], insertbackground=p["ink"], relief="solid", bd=1, font=("Microsoft YaHei UI", 8), wrap="word")
+            if self._sa_add_inst:
+                t_inst.insert("1.0", self._sa_add_inst)
+            t_inst.pack(fill="x", pady=(0, 5))
+
+            def _submit_sa() -> None:
+                tv = title_var.get().strip()
+                iv = t_inst.get("1.0", "end").strip()
+                self._sa_add_title = tv
+                self._sa_add_inst = iv
+                if not tv or not iv:
+                    self.show_toast("请填写任务标题和具体执行说明", "warn", 3.0)
+                    return
+                projs = (self.dashboard or {}).get("projects") or []
+                cur = next((x for x in projs if x.get("isDefault")), projs[0] if projs else None)
+                try:
+                    enqueue_subagent_task(
+                        self.client.state_dir,
+                        title=tv,
+                        instructions=iv,
+                        target_model="helium",
+                        from_model="neon",
+                        workspace=str((cur or {}).get("id") or ""),
+                        workspace_path=str((cur or {}).get("path") or ""),
+                    )
+                    self._sa_adding = False
+                    self._sa_add_title = ""
+                    self._sa_add_inst = ""
+                    self._refresh_subagent_cache(force=True)
+                    self._update_bar_visuals()
+                    self.show_toast("已加入子代理队列，切到 Helium 窗口点「⚡ 填入」即可", "ok", 3.4)
+                except Exception as exc:
+                    self.show_toast(f"派单失败：{exc}", "danger", 3.6)
+                self._render_popup(force=True)
+
+            brow = tk.Frame(form, bg=p["surface_alt"])
+            brow.pack(fill="x")
+            self._make_btn(brow, "加入队列", _submit_sa, tone="primary", padx=10, pady=2, font_size=8, bold=True).pack(side="left", padx=(0, 5))
+            self._make_btn(brow, "取消", lambda: (setattr(self, "_sa_adding", False), self._render_popup(force=True)), padx=8, pady=2, font_size=8).pack(side="left")
+
+        if not tasks:
+            tk.Label(
+                parent,
+                text="队列为空。在 Neon 对话里说「派给 Helium 执行」，或点下方「＋ 手动派单」。",
+                bg=p["surface"],
+                fg=p["muted"],
+                font=("Microsoft YaHei UI", 8),
+                wraplength=420,
+                justify="left",
+            ).pack(fill="x", pady=(6, 8))
+        else:
+            for t in tasks[:6]:
+                tid = str(t.get("id") or "")
+                st = str(t.get("status") or "pending")
+                tm = str(t.get("targetModel") or "helium").upper()
+                fm = str(t.get("fromModel") or "neon").upper()
+                card = tk.Frame(parent, bg=p["surface_alt"], padx=8, pady=6)
+                card.pack(fill="x", pady=(0, 5))
+                top = tk.Frame(card, bg=p["surface_alt"])
+                top.pack(fill="x")
+                st_map = {
+                    "pending": (f"待 {tm} 接单", p["warn_soft"], p["warn"]),
+                    "running": (f"{tm} 执行中", p["accent_soft"], p["accent"]),
+                    "done": ("已完成 · 待验收", p["ok_soft"], p["ok"]),
+                    "failed": ("失败 / 受阻", p["danger_soft"], p["danger"]),
+                    "cancelled": ("已取消", p["btn_bg"], p["muted"]),
+                }
+                st_txt, st_bg, st_fg = st_map.get(st, (st, p["btn_bg"], p["muted"]))
+                tk.Label(top, text=f"{tid} · {t.get('title', '')}", bg=p["surface_alt"], fg=p["ink"], font=("Microsoft YaHei UI", 8, "bold"), anchor="w").pack(side="left", fill="x", expand=True)
+                tk.Label(top, text=st_txt, bg=st_bg, fg=st_fg, padx=5, pady=1, font=("Microsoft YaHei UI", 7, "bold")).pack(side="right")
+
+                desc = str(t.get("summary") or t.get("instructions") or "").replace("\n", " ").strip()
+                if len(desc) > 90:
+                    desc = desc[:90] + "…"
+                tk.Label(card, text=desc, bg=p["surface_alt"], fg=p["muted"], font=("Microsoft YaHei UI", 8), wraplength=415, justify="left", anchor="w").pack(fill="x", pady=(2, 4))
+
+                btns = tk.Frame(card, bg=p["surface_alt"])
+                btns.pack(fill="x")
+
+                def _fill_worker(task_obj=t, new_chat=False) -> None:
+                    claim_subagent_task(self.client.state_dir, str(task_obj.get("id") or ""))
+                    self._refresh_subagent_cache(force=True)
+                    self._update_bar_visuals()
+                    prompt = build_subagent_worker_prompt(task_obj, conn_name)
+                    self._inject_subagent_prompt(
+                        prompt,
+                        new_chat=new_chat,
+                        switch_task_mode=True,
+                        toast_ok=f"已填入 {str(task_obj.get('targetModel') or 'helium').upper()} 任务草稿，按 Enter 启动",
+                    )
+
+                def _fill_review(task_obj=t, from_label=fm) -> None:
+                    prompt = build_subagent_review_prompt(task_obj, conn_name)
+                    self._inject_subagent_prompt(prompt, new_chat=False, toast_ok=f"已填入 {from_label} 验收草稿，按 Enter 验收")
+
+                def _del_task(task_id=tid) -> None:
+                    delete_subagent_task(self.client.state_dir, task_id)
+                    self._refresh_subagent_cache(force=True)
+                    self._update_bar_visuals()
+                    self._render_popup(force=True)
+
+                if st in ("pending", "running"):
+                    self._make_btn(btns, f"⚡ 填入 {tm}", lambda fn=_fill_worker: fn(new_chat=False), tone="primary", padx=7, pady=1, font_size=8, bold=True).pack(side="left", padx=(0, 4))
+                    self._make_btn(btns, "🚀 新对话派发", lambda fn=_fill_worker: fn(new_chat=True), padx=7, pady=1, font_size=8).pack(side="left", padx=(0, 4))
+                else:
+                    self._make_btn(btns, f"✅ 交回 {fm} 验收", _fill_review, tone="ok", padx=7, pady=1, font_size=8, bold=True).pack(side="left", padx=(0, 4))
+                self._make_btn(btns, "删除", _del_task, padx=6, pady=1, font_size=8).pack(side="right")
+
+        foot = tk.Frame(parent, bg=p["surface"])
+        foot.pack(fill="x", pady=(4, 0))
+        self._make_btn(foot, "＋ 手动派单", lambda: (setattr(self, "_sa_adding", not self._sa_adding), self._render_popup(force=True)), tone="primary", padx=8, pady=2, font_size=8).pack(side="left", padx=(0, 5))
+        if (counts.get("done", 0) + counts.get("failed", 0) + counts.get("cancelled", 0)) > 0:
+            def _clear_done() -> None:
+                clear_finished_subagent_tasks(self.client.state_dir)
+                self._refresh_subagent_cache(force=True)
+                self._update_bar_visuals()
+                self._render_popup(force=True)
+            self._make_btn(foot, "🧹 清理已完成", _clear_done, padx=8, pady=2, font_size=8).pack(side="right")
+
     def _render_workspace_drawer(self, parent: tk.Frame) -> None:
         p = self.palette
         projects = list((self.dashboard or {}).get("projects") or [])
@@ -3013,6 +3347,16 @@ class DesktopIslandApp:
             pady=2,
             font_size=8,
         ).pack(side="left", padx=(0, 5))
+        cursor_on = get_cursor_trace_enabled(self.client.state_dir)
+        self._make_btn(
+            b_btns,
+            "🖱 轨迹开" if cursor_on else "🖱 轨迹关",
+            self._toggle_browser_cursor_trace,
+            tone="ok" if cursor_on else "ghost",
+            padx=7,
+            pady=2,
+            font_size=8,
+        ).pack(side="left", padx=(0, 5))
         self._make_btn(
             b_btns,
             "📂 目录",
@@ -3174,6 +3518,18 @@ class DesktopIslandApp:
                 self._schedule(lambda m=err_msg: self.show_toast(f"清理登录态失败：{m}", "danger", 3.8))
 
         threading.Thread(target=_worker, name="bridge-desktop-clear-browser", daemon=True).start()
+
+    def _toggle_browser_cursor_trace(self) -> None:
+        current = get_cursor_trace_enabled(self.client.state_dir)
+        target = not current
+        try:
+            set_cursor_trace_enabled(self.client.state_dir, target)
+            msg = "已开启内置浏览器 AI 鼠标轨迹与点击波纹（实时生效）" if target else "已关闭内置浏览器 AI 鼠标轨迹（实时生效）"
+            self.show_toast(msg, "ok", 3.0)
+        except Exception as exc:
+            self.show_toast(f"切换鼠标轨迹失败：{exc}", "danger", 3.6)
+        if self.active_drawer == "settings":
+            self._render_popup(force=True)
 
     def _open_browser_profile_dir(self) -> None:
         pdir = browser_profile_dir(self.client.state_dir)

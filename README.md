@@ -2,7 +2,7 @@
 
 [English Overview](#english-overview) | [中文说明](#中文说明)
 
-> **Standalone Windows Dynamic Island companion** for the official **Google Gemini Desktop App (`Gemini.exe`)** — currently at **`v0.1.3`** (MIT License).
+> **Standalone Windows Dynamic Island companion** for the official **Google Gemini Desktop App (`Gemini.exe`)** — currently at **`v0.1.4`** (MIT License).
 >
 > Derived from our web enhanced edition [SDAS123F/Gemini-Bridge](https://github.com/SDAS123F/Gemini-Bridge), whose underlying local MCP bridge architecture was originally created by [Sword-New-New/Gemini-Bridge](https://github.com/Sword-New-New/Gemini-Bridge) (`v0.1.6`, MIT). Maintained and updated independently from the browser extension while sharing the exact same local MCP service and memory vault.
 
@@ -34,7 +34,7 @@
 <a id="中文说明"></a>
 ## 中文说明
 
-面向 **Google Gemini 官方 Windows 桌面端（`Gemini.exe`）** 的独立随动「桌面灵动岛」伴侣，当前版本 `v0.1.3`。
+面向 **Google Gemini 官方 Windows 桌面端（`Gemini.exe`）** 的独立随动「桌面灵动岛」伴侣，当前版本 `v0.1.4`。
 
 ### 开源继承与致谢
 - **最底层开源项目**：[Sword-New-New/Gemini-Bridge](https://github.com/Sword-New-New/Gemini-Bridge)（`v0.1.6`，MIT License）——非常感谢原作者搭好的本地 MCP 桥接架构与本机审批控制协议。
@@ -46,6 +46,12 @@
 ---
 
 ## 更新记录
+
+### `v0.1.4`
+- **内置浏览器 AI 鼠标轨迹实时开关**：`browser_helper.py` 新增 `cursor_settings.json` 读写，`⚙ 设置 → 内置浏览器（网页操作）` 新增 **`🖱 轨迹开 / 🖱 轨迹关`** 按钮，实时控制共享后端内置浏览器的 Antigravity 风格发光鼠标箭头、蓝色拖尾与点击波纹（无需重启，与网页端实时互通）。
+- **半自动双窗子代理队列（Neon ↔ Helium）**：新增 `bridge_desktop/subagent_helper.py` 与顶栏 **`子代理`** 按钮（有待接单时橙色高亮 `子代理 N`，待验收时绿色高亮）；抽屉支持 **`⚡ 填入 HELIUM`**、**`🚀 新对话派发`**、**`✅ 交回 NEON 验收`**、**`＋ 手动派单`**、**`🧹 清理已完成`**，共享 `<state_dir>/subagent_queue.json`，全程零自动发送、由你按 Enter 确认。
+- **主代理编排模式开关**：子代理抽屉顶部新增 **`🧭 主代理模式：开 / 关`**、**`🌐 浏览器派 Helium`** 与 **`⚙ 重活派 Helium`**（共享 `subagent_settings.json`）；开启后顶栏显示 `子代理·主`，Neon 调工具时自动收到路由提示自觉派单。
+- **仅子代理派单自动切 `Task` 模式**：`auto_mention.py` 新增独立线程局部 UIA 探针 `ensure_gemini_task_mode(hwnd)`；仅在手动点击子代理派单按钮且当前停在空白新对话首页、同时存在 `Chat / 对话` 与 `Task / 任务` 按钮时安全切换至 `Task` 模式（绝不后台静默点击、不影响验收与其他按钮）。
 
 ### `v0.1.3`
 - **Antigravity 风格「工作区」选择器（优先当前工作区 · 保留全机可见）**：灵动岛顶栏新增 **`工作区`** 按钮（与网页端共用同一份 `projects.json`），展开抽屉可按目录名查看全部工作区，支持一键 **`设为优先`**、**`⚡ 填入当前`**、**`🚀 新对话`**（自动 `Ctrl+Shift+O` 新开对话并填入工作区优先说明，绝不自动按回车）及 **`📂` 打开目录**。

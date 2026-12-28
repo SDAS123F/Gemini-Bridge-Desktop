@@ -13,6 +13,7 @@ from typing import Any
 COOKIE_SYNC_FILE = "synced_cookies.json"
 COOKIE_META_FILE = "cookies_sync_meta.json"
 COOKIE_CLEAR_MARKER = "cookies_clear_marker.json"
+CURSOR_SETTINGS_FILE = "cursor_settings.json"
 EXCLUDED_COOKIE_DOMAINS = (
     "google.com",
     "googleapis.com",
@@ -163,6 +164,28 @@ def import_cookies_to_isolated_browser(state_dir: Path | str, raw_text: str) -> 
 def browser_profile_dir(state_dir: Path | str) -> Path:
     """返回与 Gemini Bridge 后端 web 插件共用的独立内置浏览器 Profile 目录。"""
     return Path(state_dir).expanduser().resolve() / "browser-profile"
+
+
+def get_cursor_trace_enabled(state_dir: Path | str) -> bool:
+    """读取独立内置浏览器的 AI 鼠标轨迹开关（默认开启，与后端实时互通）。"""
+    path = browser_profile_dir(state_dir) / CURSOR_SETTINGS_FILE
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        return bool(raw.get("enabled", True)) if isinstance(raw, dict) else True
+    except (OSError, ValueError):
+        return True
+
+
+def set_cursor_trace_enabled(state_dir: Path | str, enabled: bool) -> dict[str, Any]:
+    """写入独立内置浏览器的 AI 鼠标轨迹开关（即时生效，无需重启后端）。"""
+    pdir = browser_profile_dir(state_dir)
+    pdir.mkdir(parents=True, exist_ok=True)
+    path = pdir / CURSOR_SETTINGS_FILE
+    payload = {"enabled": bool(enabled), "updatedAt": time.time()}
+    tmp = pdir / ".cursor_settings.tmp"
+    tmp.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+    os.replace(tmp, path)
+    return {"enabled": bool(enabled), "path": str(path)}
 
 
 def find_chromium_executable() -> Path | None:

@@ -251,7 +251,7 @@ class TestBridgeClientAndHelpers(unittest.TestCase):
         )
 
     def test_ui_helpers(self):
-        self.assertEqual(__version__, "0.1.3")
+        self.assertEqual(__version__, "0.1.4")
         self.assertEqual(resolve_palette("light")["dark"], False)
         self.assertEqual(resolve_palette("dark")["dark"], True)
         self.assertEqual(format_approval_risk({"action": "machine_write"})[1], "danger")
@@ -890,6 +890,84 @@ class TestWorkspacePickerHelpers(unittest.TestCase):
 
         self.assertEqual(DesktopIslandApp._workspace_display_name({"id": "project-abc", "path": "D:\\项目\\rp1"}), "rp1")
         self.assertEqual(DesktopIslandApp._workspace_display_name({"id": "demo", "path": ""}), "demo")
+
+    def test_cursor_trace_settings_persistence(self):
+        from bridge_desktop.browser_helper import (
+            CURSOR_SETTINGS_FILE,
+            browser_profile_dir,
+            get_cursor_trace_enabled,
+            set_cursor_trace_enabled,
+        )
+
+        with tempfile.TemporaryDirectory() as td:
+            self.assertTrue(get_cursor_trace_enabled(td))
+            res_off = set_cursor_trace_enabled(td, False)
+            self.assertFalse(res_off["enabled"])
+            self.assertTrue((browser_profile_dir(td) / CURSOR_SETTINGS_FILE).is_file())
+            self.assertFalse(get_cursor_trace_enabled(td))
+            res_on = set_cursor_trace_enabled(td, True)
+            self.assertTrue(res_on["enabled"])
+            self.assertTrue(get_cursor_trace_enabled(td))
+
+    def test_subagent_queue_lifecycle_and_prompts(self):
+        from bridge_desktop.subagent_helper import (
+            build_review_prompt,
+            build_worker_prompt,
+            claim_subagent_task,
+            clear_finished_subagent_tasks,
+            delete_subagent_task,
+            enqueue_subagent_task,
+            list_subagent_tasks,
+        )
+
+        with tempfile.TemporaryDirectory() as td:
+            enq = enqueue_subagent_task(
+                td,
+                title="修复按钮样式",
+                instructions="修改 login.css 按钮圆角并跑测试",
+                target_model="helium",
+                from_model="neon",
+                workspace="rp1",
+                workspace_path="D:\\rp1",
+            )
+            task = enq["task"]
+            self.assertEqual(task["status"], "pending")
+            self.assertEqual(enq["counts"]["pending"], 1)
+
+            wp = build_worker_prompt(task, "Gemini Bridge")
+            self.assertTrue(wp.startswith("@Gemini Bridge "))
+            self.assertIn("subagent_report", wp)
+            self.assertIn(task["id"], wp)
+
+            claimed = claim_subagent_task(td, task["id"])
+            self.assertTrue(claimed["claimed"])
+            self.assertEqual(claimed["task"]["status"], "running")
+
+            # Simulate worker report by updating shared JSON
+            task_done = dict(claimed["task"], status="done", summary="已修复并测试通过", artifacts=["D:\\rp1\\login.css"])
+            rp = build_review_prompt(task_done, "Gemini Bridge")
+            self.assertIn("已完成", rp)
+            self.assertIn("login.css", rp)
+
+            listed = list_subagent_tasks(td)
+            self.assertEqual(len(listed["tasks"]), 1)
+            self.assertEqual(delete_subagent_task(td, task["id"])["deleted"], True)
+            self.assertEqual(clear_finished_subagent_tasks(td)["cleared"], 0)
+
+            from bridge_desktop.subagent_helper import get_subagent_settings, set_subagent_settings
+
+            self.assertFalse(get_subagent_settings(td)["orchestratorEnabled"])
+            s = set_subagent_settings(td, {"orchestratorEnabled": True, "delegateHeavy": False})
+            self.assertTrue(s["orchestratorEnabled"])
+            self.assertTrue(s["delegateBrowser"])
+            self.assertFalse(s["delegateHeavy"])
+
+            from bridge_desktop.auto_mention import is_new_chat_home_key
+
+            self.assertTrue(is_new_chat_home_key(""))
+            self.assertTrue(is_new_chat_home_key("/app"))
+            self.assertTrue(is_new_chat_home_key("https://gemini.google.com/u/0/app"))
+            self.assertFalse(is_new_chat_home_key("https://gemini.google.com/app/abc123"))
 
 
 if __name__ == "__main__":

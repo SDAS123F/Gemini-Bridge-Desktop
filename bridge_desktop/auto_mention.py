@@ -31,8 +31,14 @@ VT_BSTR = 8
 UIA_CONTROL_TYPE_PROP = 30003
 UIA_NAME_PROP = 30005
 UIA_EDIT_CONTROL_TYPE = 50004
+UIA_BUTTON_CONTROL_TYPE = 50000
+UIA_RADIO_CONTROL_TYPE = 50013
+UIA_TABITEM_CONTROL_TYPE = 50019
 UIA_DOCUMENT_CONTROL_TYPE = 50030
+UIA_INVOKE_PATTERN_ID = 10000
 UIA_VALUE_PATTERN_ID = 10002
+UIA_SELECTION_ITEM_PATTERN_ID = 10010
+UIA_TOGGLE_PATTERN_ID = 10015
 TREE_SCOPE_DESCENDANTS = 4
 
 MAX_ACTIVATED_CHATS = 80
@@ -59,6 +65,15 @@ def is_persistent_chat_key(chat_key: str) -> bool:
     """判断是否为具体历史/进行中对话（而非空白 /app 首页）。"""
     k = normalize_chat_key(chat_key)
     return k.startswith("/app/") and len(k) > len("/app/")
+
+
+def is_new_chat_home_key(chat_key: str) -> bool:
+    """判断是否为空白新对话首页（如 /、/app、/u/0/app）。"""
+    k = normalize_chat_key(chat_key)
+    if k in ("", "/", "/app"):
+        return True
+    parts = [p for p in k.split("/") if p]
+    return len(parts) == 3 and parts[0] == "u" and parts[1].isdigit() and parts[2] == "app"
 
 
 @dataclass
@@ -329,6 +344,121 @@ class WindowsUIAProbe:
             except Exception:
                 pass
             self._com_inited = False
+
+
+def _find_mode_button(probe: WindowsUIAProbe, root_el: int, names: tuple[str, ...]) -> int:
+    allowed_types = {UIA_BUTTON_CONTROL_TYPE, UIA_RADIO_CONTROL_TYPE, UIA_TABITEM_CONTROL_TYPE}
+    for label in names:
+        cond = probe._create_str_cond(UIA_NAME_PROP, label)
+        if not cond:
+            continue
+        try:
+            el = probe._find_first(root_el, cond)
+            if not el:
+                continue
+            ctype = ctypes.c_int(0)
+            hr = _vtable_call(el, 21, ctypes.c_long, ctypes.POINTER(ctypes.c_int))(el, ctypes.byref(ctype))
+            if hr == 0 and ctype.value in allowed_types:
+                return el
+            _com_release(el)
+        finally:
+            _com_release(cond)
+    return 0
+
+
+def ensure_gemini_task_mode(hwnd: int) -> tuple[bool, str]:
+    """仅在用户手动点击『子代理派单』按钮且当前停在空白新对话首页时，尝试切到 Task 模式。
+
+    双重防误点：必须为新对话首页，且窗口内同时存在 Chat/对话 与 Task/任务 按钮；
+    绝不后台静默调用，绝不自动按回车发送。
+    """
+    if not IS_WINDOWS or not hwnd:
+        return False, "unsupported"
+    probe = WindowsUIAProbe()
+    if not probe.init_thread():
+        return False, "uia_unavailable"
+    root_ptr = ctypes.c_void_p()
+    try:
+        hr = _vtable_call(probe._uia, 6, ctypes.c_long, wintypes.HWND, ctypes.POINTER(ctypes.c_void_p))(
+            probe._uia, wintypes.HWND(hwnd), ctypes.byref(root_ptr)
+        )
+        if hr != 0 or not root_ptr.value:
+            return False, "no_root"
+        root_el = int(root_ptr.value)
+        try:
+            doc_el = probe._find_first(root_el, probe._cond_doc)
+            chat_key = ""
+            if doc_el:
+                try:
+                    chat_key = normalize_chat_key(probe._get_value_pattern_text(doc_el))
+                finally:
+                    _com_release(doc_el)
+            if not is_new_chat_home_key(chat_key):
+                return False, "not_new_chat"
+
+            task_el = _find_mode_button(probe, root_el, ("Task", "任务"))
+            if not task_el:
+                return False, "task_not_found"
+            chat_el = _find_mode_button(probe, root_el, ("Chat", "对话"))
+            if not chat_el:
+                _com_release(task_el)
+                return False, "chat_pair_missing"
+            _com_release(chat_el)
+
+            try:
+                # 1. SelectionItemPattern (Tab / Radio)
+                sel_pat = ctypes.c_void_p()
+                if _vtable_call(task_el, 16, ctypes.c_long, ctypes.c_int, ctypes.POINTER(ctypes.c_void_p))(
+                    task_el, UIA_SELECTION_ITEM_PATTERN_ID, ctypes.byref(sel_pat)
+                ) == 0 and sel_pat.value:
+                    try:
+                        is_sel = wintypes.BOOL()
+                        _vtable_call(sel_pat.value, 6, ctypes.c_long, ctypes.POINTER(wintypes.BOOL))(
+                            sel_pat.value, ctypes.byref(is_sel)
+                        )
+                        if is_sel.value:
+                            return True, "already_task"
+                        hr_s = _vtable_call(sel_pat.value, 3, ctypes.c_long)(sel_pat.value)
+                        return (hr_s == 0), ("switched" if hr_s == 0 else "select_failed")
+                    finally:
+                        _com_release(sel_pat.value)
+
+                # 2. TogglePattern
+                tog_pat = ctypes.c_void_p()
+                if _vtable_call(task_el, 16, ctypes.c_long, ctypes.c_int, ctypes.POINTER(ctypes.c_void_p))(
+                    task_el, UIA_TOGGLE_PATTERN_ID, ctypes.byref(tog_pat)
+                ) == 0 and tog_pat.value:
+                    try:
+                        state = ctypes.c_int(0)
+                        _vtable_call(tog_pat.value, 4, ctypes.c_long, ctypes.POINTER(ctypes.c_int))(
+                            tog_pat.value, ctypes.byref(state)
+                        )
+                        if state.value == 1:
+                            return True, "already_task"
+                        hr_t = _vtable_call(tog_pat.value, 3, ctypes.c_long)(tog_pat.value)
+                        return (hr_t == 0), ("switched" if hr_t == 0 else "toggle_failed")
+                    finally:
+                        _com_release(tog_pat.value)
+
+                # 3. InvokePattern (fallback button)
+                inv_pat = ctypes.c_void_p()
+                if _vtable_call(task_el, 16, ctypes.c_long, ctypes.c_int, ctypes.POINTER(ctypes.c_void_p))(
+                    task_el, UIA_INVOKE_PATTERN_ID, ctypes.byref(inv_pat)
+                ) == 0 and inv_pat.value:
+                    try:
+                        hr_i = _vtable_call(inv_pat.value, 3, ctypes.c_long)(inv_pat.value)
+                        return (hr_i == 0), ("switched" if hr_i == 0 else "invoke_failed")
+                    finally:
+                        _com_release(inv_pat.value)
+                return False, "no_pattern"
+            finally:
+                _com_release(task_el)
+        finally:
+            _com_release(root_el)
+    except Exception:
+        return False, "error"
+    finally:
+        probe.close_thread()
 
 
 class AutoMentionStateMachine:
