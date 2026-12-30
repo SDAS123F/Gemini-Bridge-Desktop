@@ -307,7 +307,11 @@ def check_desktop_update(
 def _safe_extract_zip(zip_path: Path, dest_dir: Path) -> None:
     dest_resolved = dest_dir.resolve()
     with zipfile.ZipFile(zip_path, "r") as zf:
+        if len(zf.infolist()) > 5000 or sum(i.file_size for i in zf.infolist()) > MAX_UPDATE_ZIP_BYTES * 4:
+            raise ValueError("Expanded package too large")
         for info in zf.infolist():
+            if ":" in info.filename:
+                raise ValueError("Invalid archive member")
             if info.is_dir():
                 continue
             member_path = (dest_resolved / info.filename).resolve()
@@ -343,6 +347,86 @@ def get_install_root() -> Path:
     return Path(__file__).resolve().parent.parent
 
 
+def _atomic_copy(src, dst):
+    from .state_io import replace
+    with tempfile.NamedTemporaryFile(dir=dst.parent, delete=False) as handle:
+        staged = Path(handle.name)
+    try:
+        shutil.copy2(src, staged)
+        replace(staged, dst)
+    finally:
+        staged.unlink(missing_ok=True)
+
+
+def _install_files(root, source):
+    from .state_io import atomic_json
+    txn = root / ".desktop-transaction"
+    journal = txn / "journal.json"
+    if txn.is_symlink() or txn.resolve().parent != root:
+        raise ValueError("Invalid update staging path")
+
+    def rollback(entries):
+        for entry in reversed(entries):
+            rel = Path(entry["path"])
+            dst = root / rel
+            if not dst.resolve().is_relative_to(root) or rel.is_absolute() or ".." in rel.parts:
+                raise ValueError("Invalid rollback target")
+            if entry["kind"] == "overwrite":
+                _atomic_copy(txn / "original" / rel, dst)
+            elif entry["kind"] == "add":
+                dst.unlink(missing_ok=True)
+            elif dst.is_dir():
+                dst.rmdir()
+
+    if journal.exists():
+        prior = json.loads(journal.read_text("utf-8"))
+        if not prior["committed"]:
+            rollback(prior["entries"])
+        shutil.rmtree(txn)
+    files = sorted(p for p in (source / "bridge_desktop").rglob("*")
+                   if p.is_file() and "__pycache__" not in p.parts and p.suffix.lower() not in {".pyc", ".pyo"})
+    files.extend(source / n for n in UPDATABLE_TOP_FILES if (source / n).is_file())
+    for src in files:
+        dst = root / src.relative_to(source)
+        if dst.is_symlink() or dst.resolve() != dst or not dst.resolve().is_relative_to(root):
+            raise ValueError("Invalid update target")
+        if src.suffix.lower() == ".bat":
+            raw = src.read_bytes()
+            raw.decode("utf-8")
+            if raw.startswith(b"\xef\xbb\xbf") or b"\r\n" not in raw or re.search(rb"(?<!\r)\n|\r(?!\n)", raw):
+                raise ValueError("BAT must be UTF-8 without BOM and use CRLF")
+
+    entries = []
+    def record(target, kind):
+        entries.append({"path": target.relative_to(root).as_posix(), "kind": kind})
+        atomic_json(journal, {"entries": entries, "committed": False})
+
+    try:
+        for src in files:
+            rel = src.relative_to(source)
+            dst = root / rel
+            parent = root
+            for name in rel.parts[:-1]:
+                parent /= name
+                if not parent.exists():
+                    record(parent, "directory")
+                    parent.mkdir()
+            if dst.exists():
+                backup = txn / "original" / rel
+                backup.parent.mkdir(exist_ok=True, parents=True)
+                shutil.copy2(dst, backup)
+                record(dst, "overwrite")
+            else:
+                record(dst, "add")
+            _atomic_copy(src, dst)
+        atomic_json(journal, {"entries": entries, "committed": True})
+    except Exception as exc:
+        rollback(entries)
+        shutil.rmtree(txn, ignore_errors=True)
+        raise RuntimeError("Desktop update rolled back") from exc
+    shutil.rmtree(txn, ignore_errors=True)
+
+
 def apply_desktop_update(
     install_root: Path | str,
     download_url: str,
@@ -376,44 +460,9 @@ def apply_desktop_update(
         src_pkg = src_root / "bridge_desktop"
         new_ver = _read_version_from_init(src_pkg / "__init__.py") or "latest"
 
-        # 1. 备份当前运行文件，便于失败时无损回滚
-        shutil.copytree(pkg_dst, backup_dir / "bridge_desktop", ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
-        backed_files: list[str] = []
-        for fname in UPDATABLE_TOP_FILES:
-            fp = root / fname
-            if fp.is_file():
-                shutil.copy2(fp, backup_dir / fname)
-                backed_files.append(fname)
-
-        # 2. 覆盖新代码（绝不碰 .git、config.json 或记忆库）
-        try:
-            for item in src_pkg.rglob("*"):
-                if not item.is_file():
-                    continue
-                if "__pycache__" in item.parts or item.suffix.lower() in {".pyc", ".pyo"}:
-                    continue
-                rel = item.relative_to(src_pkg)
-                target = pkg_dst / rel
-                target.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(item, target)
-            for fname in UPDATABLE_TOP_FILES:
-                sfp = src_root / fname
-                if sfp.is_file():
-                    shutil.copy2(sfp, root / fname)
-        except Exception as exc:
-            # 自动回滚到升级前状态
-            try:
-                for bitem in (backup_dir / "bridge_desktop").rglob("*"):
-                    if bitem.is_file():
-                        rel = bitem.relative_to(backup_dir / "bridge_desktop")
-                        dst = pkg_dst / rel
-                        dst.parent.mkdir(parents=True, exist_ok=True)
-                        shutil.copy2(bitem, dst)
-                for fname in backed_files:
-                    shutil.copy2(backup_dir / fname, root / fname)
-            except Exception:
-                pass
-            raise RuntimeError(f"原地更新失败，已自动回滚：{exc}") from exc
+        from .state_io import resource_lock
+        with resource_lock(root / ".desktop-update"):
+            _install_files(root, src_root)
 
     return {
         "updated": True,

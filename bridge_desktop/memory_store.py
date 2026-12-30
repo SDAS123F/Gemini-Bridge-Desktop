@@ -1,8 +1,10 @@
 """可视化记忆库数据层：直读/编辑本机 memory.sqlite3 与检查点快照，并构建注入提示词。"""
 
 from __future__ import annotations
+from .state_io import atomic_json, resource_lock
 
 from dataclasses import dataclass, field
+from .safety import checkpoint_path
 import json
 import os
 from pathlib import Path
@@ -68,6 +70,7 @@ class CheckpointRecord:
     path: str
     preview: str
     auto: bool = False
+    directory: str = ""
 
     @property
     def display_title(self) -> str:
@@ -170,10 +173,26 @@ def list_memories(
     try:
         if not _has_table(conn, "memories"):
             return []
+        def match_memory(title, content, display, tags, refs, row_kind):
+            if project and project != "all" and display != project.strip():
+                return False
+            if kind and kind != "all" and (row_kind or "fact").lower() != kind.strip().lower():
+                return False
+            if not query:
+                return True
+            try:
+                paths = json.loads(refs or "[]")
+            except ValueError:
+                paths = []
+            hay = " ".join([title or "", content or "", display, " ".join(x.strip() for x in (tags or "").split(",") if x.strip()),
+                            " ".join(str(x).strip() for x in paths) if isinstance(paths, list) else ""])
+            return query.strip().casefold() in hay.casefold()
+
+        conn.create_function("match_memory", 6, match_memory)
         rows = conn.execute(
             "SELECT id, project, project_display, kind, title, content, refs_json, tags, importance, created_at, updated_at "
-            "FROM memories ORDER BY importance DESC, updated_at DESC LIMIT ?",
-            (int(limit),),
+            "FROM memories WHERE match_memory(title, content, COALESCE(NULLIF(project_display,''), project, 'global'), tags, refs_json, kind) "
+            "ORDER BY importance DESC, updated_at DESC LIMIT ?", (int(limit),)
         ).fetchall()
     except sqlite3.Error:
         return []
@@ -375,6 +394,10 @@ def list_checkpoints(checkpoint_dir: Path | str, *, query: str = "") -> list[Che
     for row in raw:
         if not isinstance(row, dict) or not row.get("id"):
             continue
+        try:
+            local = checkpoint_path(checkpoint_dir, row["id"])
+        except (ValueError, OSError):
+            continue
         rec = CheckpointRecord(
             id=str(row.get("id") or ""),
             title=str(row.get("title") or ""),
@@ -382,7 +405,7 @@ def list_checkpoints(checkpoint_dir: Path | str, *, query: str = "") -> list[Che
             created_at=str(row.get("created_at") or ""),
             created_ts=float(row.get("created_ts") or 0.0),
             chars=int(row.get("chars") or 0),
-            path=str(row.get("path") or ""),
+            path=str(local), directory=str(local.parent),
             preview=str(row.get("preview") or ""),
             auto=bool(row.get("auto", False)),
         )
@@ -396,11 +419,12 @@ def list_checkpoints(checkpoint_dir: Path | str, *, query: str = "") -> list[Che
 
 def read_checkpoint_body(ckpt: CheckpointRecord, *, max_chars: int = 6000) -> str:
     """读取检查点 Markdown 正文（若文件不存在则回退到 preview）。"""
-    if ckpt.path:
-        p = Path(ckpt.path)
+    if ckpt.directory:
+        p = checkpoint_path(ckpt.directory, ckpt.id)
         if p.is_file():
             try:
-                text = p.read_text(encoding="utf-8", errors="replace").strip()
+                with p.open(encoding="utf-8", errors="replace") as source:
+                    text = source.read(max_chars + 1).strip()
                 if len(text) > max_chars:
                     return text[:max_chars] + "\n...(内容较长，完整内容请调用 machine_load_checkpoint 读取)"
                 return text
@@ -415,6 +439,11 @@ def delete_checkpoint_record(checkpoint_dir: Path | str, ckpt_id: str) -> bool:
     if not cid or not checkpoint_dir:
         return False
     cdir = Path(checkpoint_dir)
+    with resource_lock(cdir / "index.json"):
+        return _delete_locked(cdir, cid)
+
+
+def _delete_locked(cdir, cid):
     idx = cdir / "index.json"
     if not idx.is_file():
         return False
@@ -431,15 +460,13 @@ def delete_checkpoint_record(checkpoint_dir: Path | str, ckpt_id: str) -> bool:
     for row in raw:
         if isinstance(row, dict) and str(row.get("id") or "") == cid:
             found = True
-            removed_path = str(row.get("path") or "")
+            removed_path = checkpoint_path(cdir, cid)
             continue
         kept.append(row)
     if not found:
         return False
 
-    tmp = cdir / "index.json.tmp"
-    tmp.write_text(json.dumps(kept, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    tmp.replace(idx)
+    atomic_json(idx, kept)
     if removed_path:
         try:
             p = Path(removed_path)

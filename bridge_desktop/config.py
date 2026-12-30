@@ -122,6 +122,11 @@ def sanitize_config(raw: Any) -> dict[str, Any]:
 
     state_override = str(raw.get("bridgeStateDir") or "").strip()
     cfg["bridgeStateDir"] = state_override
+    leases = raw.get("autoPolicyLease")
+    if isinstance(leases, list):
+        cfg["autoPolicyLease"] = [p for p in leases if isinstance(p, dict)
+            and type(p.get("revision")) is int and isinstance(p.get("projectId"), str)
+            and isinstance(p.get("policy"), dict) and isinstance(p["policy"].get("connectionId"), str)]
 
     return cfg
 
@@ -145,7 +150,7 @@ def save_config(cfg: dict[str, Any], config_dir: Path | None = None) -> dict[str
     root.mkdir(parents=True, exist_ok=True)
     clean = sanitize_config(cfg)
     path = root / "config.json"
-    tmp = root / "config.json.tmp"
-    tmp.write_text(json.dumps(clean, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    tmp.replace(path)
+    from .state_io import atomic_json, resource_lock
+    with resource_lock(path):
+        atomic_json(path, clean)
     return clean

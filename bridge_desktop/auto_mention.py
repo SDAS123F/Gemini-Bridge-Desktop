@@ -22,7 +22,7 @@ import time
 from typing import Callable
 import uuid
 
-from .win32_dock import IS_WINDOWS, _send_unicode_text, _wait_modifiers_released
+from .win32_dock import INPUT_LOCK, IS_WINDOWS, target_is_foreground, _send_unicode_text, _wait_modifiers_released
 
 COINIT_MULTITHREADED = 0x0
 CLSCTX_INPROC_SERVER = 0x1
@@ -70,7 +70,7 @@ def is_persistent_chat_key(chat_key: str) -> bool:
 def is_new_chat_home_key(chat_key: str) -> bool:
     """判断是否为空白新对话首页（如 /、/app、/u/0/app）。"""
     k = normalize_chat_key(chat_key)
-    if k in ("", "/", "/app"):
+    if k in ("/", "/app"):
         return True
     parts = [p for p in k.split("/") if p]
     return len(parts) == 3 and parts[0] == "u" and parts[1].isdigit() and parts[2] == "app"
@@ -196,7 +196,10 @@ class WindowsUIAProbe:
                 c = self._create_str_cond(UIA_NAME_PROP, label)
                 if c:
                     self._cond_stops.append(c)
-            return bool(self._cond_edit and self._cond_doc)
+            if not (self._cond_edit and self._cond_doc):
+                self.close_thread()
+                return False
+            return True
         except Exception:
             self.close_thread()
             return False
@@ -372,7 +375,7 @@ def ensure_gemini_task_mode(hwnd: int) -> tuple[bool, str]:
     双重防误点：必须为新对话首页，且窗口内同时存在 Chat/对话 与 Task/任务 按钮；
     绝不后台静默调用，绝不自动按回车发送。
     """
-    if not IS_WINDOWS or not hwnd:
+    if not IS_WINDOWS or not target_is_foreground(hwnd):
         return False, "unsupported"
     probe = WindowsUIAProbe()
     if not probe.init_thread():
@@ -393,7 +396,9 @@ def ensure_gemini_task_mode(hwnd: int) -> tuple[bool, str]:
                     chat_key = normalize_chat_key(probe._get_value_pattern_text(doc_el))
                 finally:
                     _com_release(doc_el)
-            if not is_new_chat_home_key(chat_key):
+            snap = probe.probe(hwnd, "")
+            if not (is_new_chat_home_key(chat_key) and snap.chat_key == chat_key and snap.editor_blank
+                    and snap.editor_found and not snap.is_generating):
                 return False, "not_new_chat"
 
             task_el = _find_mode_button(probe, root_el, ("Task", "任务"))
@@ -403,56 +408,50 @@ def ensure_gemini_task_mode(hwnd: int) -> tuple[bool, str]:
             if not chat_el:
                 _com_release(task_el)
                 return False, "chat_pair_missing"
-            _com_release(chat_el)
-
+            refs = [task_el, chat_el]
             try:
-                # 1. SelectionItemPattern (Tab / Radio)
-                sel_pat = ctypes.c_void_p()
-                if _vtable_call(task_el, 16, ctypes.c_long, ctypes.c_int, ctypes.POINTER(ctypes.c_void_p))(
-                    task_el, UIA_SELECTION_ITEM_PATTERN_ID, ctypes.byref(sel_pat)
-                ) == 0 and sel_pat.value:
-                    try:
-                        is_sel = wintypes.BOOL()
-                        _vtable_call(sel_pat.value, 6, ctypes.c_long, ctypes.POINTER(wintypes.BOOL))(
-                            sel_pat.value, ctypes.byref(is_sel)
-                        )
-                        if is_sel.value:
-                            return True, "already_task"
-                        hr_s = _vtable_call(sel_pat.value, 3, ctypes.c_long)(sel_pat.value)
-                        return (hr_s == 0), ("switched" if hr_s == 0 else "select_failed")
-                    finally:
-                        _com_release(sel_pat.value)
+                patterns, containers = [], []
+                for element in (task_el, chat_el):
+                    pattern = ctypes.c_void_p()
+                    if _vtable_call(element, 16, ctypes.c_long, ctypes.c_int, ctypes.POINTER(ctypes.c_void_p))(
+                        element, UIA_SELECTION_ITEM_PATTERN_ID, ctypes.byref(pattern)
+                    ) != 0 or not pattern.value:
+                        return False, "manual"
+                    refs.append(pattern.value)
+                    patterns.append(pattern.value)
+                    container = ctypes.c_void_p()
+                    if _vtable_call(pattern.value, 7, ctypes.c_long, ctypes.POINTER(ctypes.c_void_p))(
+                        pattern.value, ctypes.byref(container)
+                    ) != 0 or not container.value:
+                        return False, "manual"
+                    refs.append(container.value)
+                    containers.append(container.value)
+                same = wintypes.BOOL()
+                if _vtable_call(probe._uia, 3, ctypes.c_long, ctypes.c_void_p, ctypes.c_void_p,
+                                ctypes.POINTER(wintypes.BOOL))(probe._uia, *containers, ctypes.byref(same)) != 0 or not same.value:
+                    return False, "not_paired"
 
-                # 2. TogglePattern
-                tog_pat = ctypes.c_void_p()
-                if _vtable_call(task_el, 16, ctypes.c_long, ctypes.c_int, ctypes.POINTER(ctypes.c_void_p))(
-                    task_el, UIA_TOGGLE_PATTERN_ID, ctypes.byref(tog_pat)
-                ) == 0 and tog_pat.value:
-                    try:
-                        state = ctypes.c_int(0)
-                        _vtable_call(tog_pat.value, 4, ctypes.c_long, ctypes.POINTER(ctypes.c_int))(
-                            tog_pat.value, ctypes.byref(state)
-                        )
-                        if state.value == 1:
-                            return True, "already_task"
-                        hr_t = _vtable_call(tog_pat.value, 3, ctypes.c_long)(tog_pat.value)
-                        return (hr_t == 0), ("switched" if hr_t == 0 else "toggle_failed")
-                    finally:
-                        _com_release(tog_pat.value)
+                def selected(ptr):
+                    flag = wintypes.BOOL()
+                    hr = _vtable_call(ptr, 6, ctypes.c_long, ctypes.POINTER(wintypes.BOOL))(ptr, ctypes.byref(flag))
+                    return bool(flag.value) if hr == 0 else None
 
-                # 3. InvokePattern (fallback button)
-                inv_pat = ctypes.c_void_p()
-                if _vtable_call(task_el, 16, ctypes.c_long, ctypes.c_int, ctypes.POINTER(ctypes.c_void_p))(
-                    task_el, UIA_INVOKE_PATTERN_ID, ctypes.byref(inv_pat)
-                ) == 0 and inv_pat.value:
-                    try:
-                        hr_i = _vtable_call(inv_pat.value, 3, ctypes.c_long)(inv_pat.value)
-                        return (hr_i == 0), ("switched" if hr_i == 0 else "invoke_failed")
-                    finally:
-                        _com_release(inv_pat.value)
-                return False, "no_pattern"
+                active = selected(patterns[0])
+                if active:
+                    return True, "already_task"
+                if active is None or not selected(patterns[1]) or not target_is_foreground(hwnd):
+                    return False, "manual"
+                if _vtable_call(patterns[0], 3, ctypes.c_long)(patterns[0]) == 0:
+                    for _ in range(5):
+                        time.sleep(0.06)
+                        if not target_is_foreground(hwnd):
+                            break
+                        if selected(patterns[0]):
+                            return True, "switched"
+                return False, "unverified"
             finally:
-                _com_release(task_el)
+                for ptr in reversed(refs):
+                    _com_release(ptr)
         finally:
             _com_release(root_el)
     except Exception:
@@ -757,24 +756,31 @@ class AutoMentionWatcher:
                 if changed:
                     self._fire_state_change()
 
-                if should_inject:
-                    _wait_modifiers_released(0.2)
-                    # 二次复核当前仍处于前台空框，避免极短切换间隙误输入
-                    recheck = probe.probe(hwnd, connector_name)
-                    if (
-                        recheck.available
-                        and recheck.editor_found
-                        and recheck.editor_focused
-                        and recheck.editor_blank
-                        and not recheck.has_mention
-                        and not recheck.is_generating
-                    ):
-                        if _send_unicode_text(mention_text):
-                            if self._on_injected:
-                                try:
-                                    self._on_injected(connector_name)
-                                except Exception:
-                                    pass
+                if should_inject and INPUT_LOCK.acquire(blocking=False):
+                    try:
+                        if _wait_modifiers_released(0.2) is False:
+                            continue
+                        # 二次复核当前仍处于前台空框，避免极短切换间隙误输入
+                        recheck = probe.probe(hwnd, connector_name)
+                        if (
+                            recheck.available
+                            and recheck.editor_found
+                            and recheck.editor_focused
+                            and recheck.editor_blank
+                            and not recheck.has_mention
+                            and not recheck.is_generating
+                            and recheck.chat_key == snap.chat_key
+                            and not self._stop_ev.is_set()
+                            and target_is_foreground(hwnd)
+                        ):
+                            if _send_unicode_text(mention_text):
+                                if self._on_injected:
+                                    try:
+                                        self._on_injected(connector_name)
+                                    except Exception:
+                                        pass
+                    finally:
+                        INPUT_LOCK.release()
                     self._stop_ev.wait(0.9)
                 else:
                     self._stop_ev.wait(0.45 if enabled else 0.9)

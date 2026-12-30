@@ -2,7 +2,7 @@
 
 [English Overview](#english-overview) | [中文说明](#中文说明)
 
-> **Standalone Windows Dynamic Island companion** for the official **Google Gemini Desktop App (`Gemini.exe`)** — currently at **`v0.1.4`** (MIT License).
+> **Standalone Windows Dynamic Island companion** for the official **Google Gemini Desktop App (`Gemini.exe`)** — currently at **`v0.1.5`** (MIT License).
 >
 > Derived from our web enhanced edition [SDAS123F/Gemini-Bridge](https://github.com/SDAS123F/Gemini-Bridge), whose underlying local MCP bridge architecture was originally created by [Sword-New-New/Gemini-Bridge](https://github.com/Sword-New-New/Gemini-Bridge) (`v0.1.6`, MIT). Maintained and updated independently from the browser extension while sharing the exact same local MCP service and memory vault.
 
@@ -34,7 +34,7 @@
 <a id="中文说明"></a>
 ## 中文说明
 
-面向 **Google Gemini 官方 Windows 桌面端（`Gemini.exe`）** 的独立随动「桌面灵动岛」伴侣，当前版本 `v0.1.4`。
+面向 **Google Gemini 官方 Windows 桌面端（`Gemini.exe`）** 的独立随动「桌面灵动岛」伴侣，当前版本 `v0.1.5`。
 
 ### 开源继承与致谢
 - **最底层开源项目**：[Sword-New-New/Gemini-Bridge](https://github.com/Sword-New-New/Gemini-Bridge)（`v0.1.6`，MIT License）——非常感谢原作者搭好的本地 MCP 桥接架构与本机审批控制协议。
@@ -46,6 +46,11 @@
 ---
 
 ## 更新记录
+
+### `v0.1.5`
+- **Visual Attach 原生图片回传与 18 项全面加固**：通过 Windows `CF_HDROP`（20 字节 `_DROPFILES`）与系统剪贴板零注入回传本地原图 / 截图，绕过官方客户端丢弃 MCP `ImageContent` 限制（严禁自动发送 Enter）；双端共享 `visual_contract.py` 核验图片身份与 SHA-256，修正剪贴板有效 `owner_hwnd` 所有权契约、全局输入互斥与 `GetClipboardSequenceNumber()` 校验、线程局部 UIA 焦点与对话核验、诚实贴入状态机（`pending → attaching → paste_requested → attached | failed | partial`）、16 项分页抽屉与「记录 → 视觉历史」常驻入口、零主线程文件 IO 及独立轮询异常边界。
+- **多对话独立记录窗口与多连接权限提示**：新增 `bridge_desktop/ui/records_window.py`，支持为同时进行的多个对话各开独立工具记录监控窗口（各自置顶 / 筛选 / 停止）；权限面板配合后端 Issue #5 修复，展示批量修改涉及的连接数及「各连接不同」混合状态提示，并排除已吊销连接的历史策略。
+- **安全加固、模块化拆分与更新回滚增强**：修复自动审批覆盖网页端主动收紧策略的问题；Win32 输入前复核前台窗口句柄与编辑器焦点，失焦立即中止；统一 `state_io.py` 跨进程锁与原子替换；`island_ui.py` 按职责拆分为 `bridge_desktop/ui/*.py` 并通过 AST 边界守卫强制主线程 `Dispatcher.post()` 通信；`self_updater.py` 强化嵌套目录事务日志回滚与 `.bat` CRLF 预检。
 
 ### `v0.1.4`
 - **内置浏览器 AI 鼠标轨迹实时开关**：`browser_helper.py` 新增 `cursor_settings.json` 读写，`⚙ 设置 → 内置浏览器（网页操作）` 新增 **`🖱 轨迹开 / 🖱 轨迹关`** 按钮，实时控制共享后端内置浏览器的 Antigravity 风格发光鼠标箭头、蓝色拖尾与点击波纹（无需重启，与网页端实时互通）。

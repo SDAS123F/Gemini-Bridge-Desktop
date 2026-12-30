@@ -251,7 +251,7 @@ class TestBridgeClientAndHelpers(unittest.TestCase):
         )
 
     def test_ui_helpers(self):
-        self.assertEqual(__version__, "0.1.4")
+        self.assertEqual(__version__, "0.1.5")
         self.assertEqual(resolve_palette("light")["dark"], False)
         self.assertEqual(resolve_palette("dark")["dark"], True)
         self.assertEqual(format_approval_risk({"action": "machine_write"})[1], "danger")
@@ -326,7 +326,7 @@ class TestBridgeClientAndHelpers(unittest.TestCase):
                 }
                 app.activities = [{"id": "a1", "action": "machine_read", "status": "succeeded", "summary": "ok", "estTokens": 120}]
                 app.show_toast("测试提示", "ok", 2.0)
-                for tab in ("context", "records", "permissions", "memory", "workspace", "settings"):
+                for tab in ("context", "records", "permissions", "memory", "workspace", "subagent", "settings"):
                     app.active_drawer = tab
                     app._render_popup(force=True)
                 app.active_drawer = "context"
@@ -730,6 +730,23 @@ class TestAutoMentionStateMachine(unittest.TestCase):
 
 
 class TestPolicyTargetsForNewWorkspace(unittest.TestCase):
+    def test_mixed_connections_exclude_revoked_history(self):
+        from bridge_desktop.ui.policy import displayed_decision, resolve_project_policy_targets
+
+        dash = {"projects": [{"id": "demo"}], "connections": [{"id": "old"}, {"id": "new"}],
+                "policies": [{"projectId": "demo", "revision": 1,
+                              "policy": {"connectionId": "old", "read": "allow", "plugins": {"web": "allow"}}}]}
+        targets = resolve_project_policy_targets(dash, "demo")
+        self.assertIsNone(displayed_decision(targets, "read"))
+        self.assertIsNone(displayed_decision(targets, "plugin:web"))
+        self.assertEqual(displayed_decision(targets, "delete"), "deny")
+        dash["connections"] = [{"id": "new"}]
+        targets = resolve_project_policy_targets(dash, "demo")
+        self.assertEqual([row["connectionId"] for row in targets], ["new"])
+        self.assertEqual(displayed_decision(targets, "read"), "deny")
+        dash["connections"] = []
+        self.assertFalse(resolve_project_policy_targets(dash, "demo"))
+
     def test_new_workspace_uses_revision_zero_and_all_plugins_not_fallback_old_project(self):
         from bridge_desktop.island_ui import (
             _loaded_plugin_keys,
@@ -964,7 +981,7 @@ class TestWorkspacePickerHelpers(unittest.TestCase):
 
             from bridge_desktop.auto_mention import is_new_chat_home_key
 
-            self.assertTrue(is_new_chat_home_key(""))
+            self.assertFalse(is_new_chat_home_key(""))
             self.assertTrue(is_new_chat_home_key("/app"))
             self.assertTrue(is_new_chat_home_key("https://gemini.google.com/u/0/app"))
             self.assertFalse(is_new_chat_home_key("https://gemini.google.com/app/abc123"))

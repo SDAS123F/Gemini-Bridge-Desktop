@@ -102,6 +102,8 @@ class MemoryStudioWindow:
 
     def close(self) -> None:
         try:
+            if getattr(self, "_search_timer", None):
+                self.win.after_cancel(self._search_timer)
             self.win.destroy()
         except Exception:
             pass
@@ -196,7 +198,12 @@ class MemoryStudioWindow:
             font=("Microsoft YaHei UI", 9),
         )
         search_entry.pack(side="left", ipady=4, padx=(0, 10))
-        self.search_var.trace_add("write", lambda *_a: self._refresh_list_view())
+        self._search_timer = None
+        def schedule_search(*_):
+            if self._search_timer:
+                self.win.after_cancel(self._search_timer)
+            self._search_timer = self.win.after(180, self._refresh_list_view)
+        self.search_var.trace_add("write", schedule_search)
 
         tabs = [
             ("all", "全部记忆"),

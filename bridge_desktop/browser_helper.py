@@ -1,6 +1,7 @@
 """独立内置浏览器一键管理（复用 <state_dir>/browser-profile 隔离 Profile，绝不触碰日常浏览器）。"""
 
 from __future__ import annotations
+from .state_io import clear_pending, cursor_state, publish_cookies, resource_lock
 
 import json
 import os
@@ -14,25 +15,13 @@ COOKIE_SYNC_FILE = "synced_cookies.json"
 COOKIE_META_FILE = "cookies_sync_meta.json"
 COOKIE_CLEAR_MARKER = "cookies_clear_marker.json"
 CURSOR_SETTINGS_FILE = "cursor_settings.json"
-EXCLUDED_COOKIE_DOMAINS = (
-    "google.com",
-    "googleapis.com",
-    "gstatic.com",
-    "googleusercontent.com",
-    "youtube.com",
-    "withgoogle.com",
-)
+from .safety import excluded_cookie_domain as _is_excluded_cookie_domain
 _SAME_SITE_MAP = {
     "no_restriction": "None",
     "none": "None",
     "lax": "Lax",
     "strict": "Strict",
 }
-
-
-def _is_excluded_cookie_domain(domain: str) -> bool:
-    host = str(domain or "").strip().lower().lstrip(".")
-    return any(host == d or host.endswith("." + d) for d in EXCLUDED_COOKIE_DOMAINS)
 
 
 def _sanitize_cookie_item(raw: Any) -> dict[str, Any] | None:
@@ -66,6 +55,20 @@ def _sanitize_cookie_item(raw: Any) -> dict[str, Any] | None:
             mapped = "Lax"
         item["sameSite"] = mapped
     return item
+
+
+def read_cookie_source(path, clipboard_text, limit=8 * 1024 * 1024):
+    if path is None:
+        if len(clipboard_text) > limit:
+            raise ValueError("Clipboard too large")
+        return clipboard_text
+    if path.stat().st_size > limit:
+        raise ValueError("Cookie file too large")
+    with path.open("rb") as source:
+        data = source.read(limit + 1)
+    if len(data) > limit:
+        raise ValueError("Cookie file too large")
+    return data.decode("utf-8-sig")
 
 
 def parse_cookies_text(raw_text: str) -> tuple[list[dict[str, Any]], int]:
@@ -141,19 +144,8 @@ def import_cookies_to_isolated_browser(state_dir: Path | str, raw_text: str) -> 
     pdir.mkdir(parents=True, exist_ok=True)
     synced_at = time.time()
     target_path = pdir / COOKIE_SYNC_FILE
-    meta_path = pdir / COOKIE_META_FILE
-    clear_marker = pdir / COOKIE_CLEAR_MARKER
-
-    payload = {"version": 1, "syncedAt": synced_at, "count": len(accepted), "cookies": accepted}
-    meta_payload = {"version": 1, "syncedAt": synced_at, "count": len(accepted)}
-    tmp = pdir / ".synced_cookies_desktop.tmp"
-    tmp.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
-    os.replace(tmp, target_path)
-    meta_path.write_text(json.dumps(meta_payload, ensure_ascii=False), encoding="utf-8")
-    try:
-        clear_marker.unlink(missing_ok=True)
-    except OSError:
-        pass
+    with resource_lock(target_path):
+        publish_cookies(pdir, {"version": 1, "syncedAt": synced_at, "count": len(accepted), "cookies": accepted})
     return {
         "imported": len(accepted),
         "skippedGoogle": skipped_google,
@@ -169,11 +161,7 @@ def browser_profile_dir(state_dir: Path | str) -> Path:
 def get_cursor_trace_enabled(state_dir: Path | str) -> bool:
     """读取独立内置浏览器的 AI 鼠标轨迹开关（默认开启，与后端实时互通）。"""
     path = browser_profile_dir(state_dir) / CURSOR_SETTINGS_FILE
-    try:
-        raw = json.loads(path.read_text(encoding="utf-8"))
-        return bool(raw.get("enabled", True)) if isinstance(raw, dict) else True
-    except (OSError, ValueError):
-        return True
+    return cursor_state(path)["cursorEnabled"]
 
 
 def set_cursor_trace_enabled(state_dir: Path | str, enabled: bool) -> dict[str, Any]:
@@ -181,11 +169,8 @@ def set_cursor_trace_enabled(state_dir: Path | str, enabled: bool) -> dict[str, 
     pdir = browser_profile_dir(state_dir)
     pdir.mkdir(parents=True, exist_ok=True)
     path = pdir / CURSOR_SETTINGS_FILE
-    payload = {"enabled": bool(enabled), "updatedAt": time.time()}
-    tmp = pdir / ".cursor_settings.tmp"
-    tmp.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
-    os.replace(tmp, path)
-    return {"enabled": bool(enabled), "path": str(path)}
+    result = cursor_state(path, enabled)
+    return {**result, "enabled": enabled, "path": str(path)}
 
 
 def find_chromium_executable() -> Path | None:
@@ -356,6 +341,9 @@ def open_isolated_browser(
 
     pdir = browser_profile_dir(state_dir)
     pdir.mkdir(parents=True, exist_ok=True)
+    from urllib.parse import urlsplit
+    if url and urlsplit(url.strip()).scheme not in ("http", "https"):
+        raise ValueError("Expected http or https URL")
     target_url = str(url or "").strip()
     if not target_url:
         welcome = _ensure_welcome_page(pdir)
@@ -375,7 +363,21 @@ def open_isolated_browser(
             getattr(subprocess, "DETACHED_PROCESS", 0)
             | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
         )
-        subprocess.Popen(cmd, creationflags=creationflags)
+        import threading
+        lease = resource_lock(pdir.parent / "browser-session", timeout=0)
+        lease.__enter__()
+        try:
+            proc = subprocess.Popen(cmd, creationflags=creationflags)
+        except BaseException:
+            lease.__exit__(None, None, None)
+            raise
+
+        def release():
+            try:
+                proc.wait()
+            finally:
+                lease.__exit__(None, None, None)
+        threading.Thread(target=release, daemon=True).start()
 
     return {
         "opened": True,
@@ -388,6 +390,16 @@ def clear_isolated_browser_state(state_dir: Path | str) -> dict[str, Any]:
     """安全清理独立内置浏览器的 Cookies 与本地登录态（严格限定在 browser-profile 内，绝不碰日常浏览器）。"""
     pdir = browser_profile_dir(state_dir)
     pdir.mkdir(parents=True, exist_ok=True)
+    with resource_lock(pdir / COOKIE_SYNC_FILE):
+        clear_pending(pdir)
+        try:
+            with resource_lock(pdir.parent / "browser-session", timeout=0):
+                return _clear_profile_storage(pdir)
+        except TimeoutError:
+            return {"cleared": False, "pending": True, "locked": 1, "removed": 0, "profileDir": str(pdir)}
+
+
+def _clear_profile_storage(pdir):
     pdir_resolved = pdir.resolve()
 
     removed = 0
@@ -411,11 +423,6 @@ def clear_isolated_browser_state(state_dir: Path | str) -> dict[str, Any]:
         except OSError:
             locked += 1
 
-    # 1. 清理网页端同步过来的明文/元数据并写入标准 clear marker（与后端 agent_browser.py 实时同步）
-    for name in (COOKIE_SYNC_FILE, COOKIE_META_FILE):
-        _safe_remove(pdir / name)
-    for stale in pdir.glob(".cookies_batch_*.jsonl"):
-        _safe_remove(stale)
 
     # 2. 清理隔离 Profile 下的 Chromium Cookies / Local Storage / Session Storage / Sessions
     default_dir = pdir / "Default"
@@ -433,12 +440,9 @@ def clear_isolated_browser_state(state_dir: Path | str) -> dict[str, Any]:
         for t in targets:
             _safe_remove(t)
 
-    # 3. 写入后端识别的标准清理标记，若 AI 内置浏览器当前开着也会自动 clear_cookies()
-    clear_marker = pdir / COOKIE_CLEAR_MARKER
-    clear_marker.write_text(json.dumps({"clearedAt": time.time()}), encoding="utf-8")
-
     return {
-        "cleared": True,
+        "cleared": not locked,
+        "pending": True,
         "removed": removed,
         "locked": locked,
         "profileDir": str(pdir),

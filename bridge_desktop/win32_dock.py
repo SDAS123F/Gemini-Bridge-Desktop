@@ -10,6 +10,7 @@ import ctypes
 from ctypes import wintypes
 from dataclasses import dataclass
 import os
+from pathlib import Path
 import sys
 import threading
 import time
@@ -53,7 +54,9 @@ DWMWCP_ROUND = 2
 
 SPI_GETWORKAREA = 48
 CF_UNICODETEXT = 13
+CF_HDROP = 15
 GMEM_MOVEABLE = 0x0002
+GMEM_ZEROINIT = 0x0040
 
 MOD_ALT = 0x0001
 MOD_SHIFT = 0x0004
@@ -97,6 +100,12 @@ if IS_WINDOWS:
     kernel32.GlobalFree.restype = wintypes.HGLOBAL
     user32.SetClipboardData.argtypes = [wintypes.UINT, wintypes.HANDLE]
     user32.SetClipboardData.restype = wintypes.HANDLE
+    kernel32.OpenProcess.restype = wintypes.HANDLE
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel32.QueryFullProcessImageNameW.argtypes = [wintypes.HANDLE, wintypes.DWORD, wintypes.LPWSTR,
+                                                   ctypes.POINTER(wintypes.DWORD)]
+    user32.GetForegroundWindow.restype = wintypes.HWND
+    user32.GetClipboardSequenceNumber.restype = wintypes.DWORD
     user32.OpenClipboard.argtypes = [wintypes.HWND]
     user32.OpenClipboard.restype = wintypes.BOOL
     user32.EmptyClipboard.argtypes = []
@@ -518,36 +527,178 @@ def apply_floating_window_style(
             pass
 
 
-def set_clipboard_text(text: str) -> bool:
-    """通过 Win32 API 安全写入 UTF-16 文本到系统剪贴板。"""
-    if not IS_WINDOWS:
-        return False
-    data = (text + "\0").encode("utf-16-le")
-    for _ in range(5):
-        if user32.OpenClipboard(None):
-            break
-        time.sleep(0.02)
-    else:
-        return False
+INPUT_LOCK = threading.RLock()
+
+
+def _single_input(busy):
+    from functools import wraps
+
+    def decorate(fn):
+        @wraps(fn)
+        def guarded(*args, **kwargs):
+            if not INPUT_LOCK.acquire(blocking=False):
+                return busy
+            try:
+                return fn(*args, **kwargs)
+            finally:
+                INPUT_LOCK.release()
+        return guarded
+    return decorate
+
+
+def _window_pid(hwnd):
+    if not IS_WINDOWS or not hwnd or not user32.IsWindow(wintypes.HWND(hwnd)):
+        return 0
+    pid = wintypes.DWORD()
+    user32.GetWindowThreadProcessId(wintypes.HWND(hwnd), ctypes.byref(pid))
+    return pid.value
+
+
+def gemini_pid(hwnd):
+    pid = _window_pid(hwnd)
+    return pid if pid and _get_process_basename(pid) == "gemini.exe" else 0
+
+
+def _sequence():
+    return int(user32.GetClipboardSequenceNumber())
+
+
+@_single_input(0)
+def _put_clipboard(owner_hwnd, fmt, payload):
+    """Return the sequence observed before releasing exclusive clipboard access."""
+    if not IS_WINDOWS or not owner_hwnd or _window_pid(owner_hwnd) != os.getpid():
+        return 0
+    memory = kernel32.GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, len(payload))
+    if not memory:
+        return 0
+    opened = transferred = False
     try:
-        user32.EmptyClipboard()
-        hmem = kernel32.GlobalAlloc(GMEM_MOVEABLE, len(data))
-        if not hmem:
-            return False
-        ptr = kernel32.GlobalLock(hmem)
+        ptr = kernel32.GlobalLock(memory)
         if not ptr:
-            kernel32.GlobalFree(hmem)
-            return False
+            return 0
         try:
-            ctypes.memmove(ptr, data, len(data))
+            ctypes.memmove(ptr, payload, len(payload))
         finally:
-            kernel32.GlobalUnlock(hmem)
-        if not user32.SetClipboardData(CF_UNICODETEXT, hmem):
-            kernel32.GlobalFree(hmem)
-            return False
-        return True
+            kernel32.GlobalUnlock(memory)
+        for delay in (0, .01, .02, .04, .08, .16):
+            if delay:
+                time.sleep(delay)
+            if user32.OpenClipboard(wintypes.HWND(owner_hwnd)):
+                opened = True
+                break
+        if not opened or not user32.EmptyClipboard():
+            return 0
+        transferred = bool(user32.SetClipboardData(fmt, memory))
+        return _sequence() if transferred else 0
     finally:
-        user32.CloseClipboard()
+        try:
+            if opened:
+                user32.CloseClipboard()
+        finally:
+            if not transferred:
+                kernel32.GlobalFree(memory)
+
+
+def set_clipboard_text(text: str, owner_hwnd: int = 0) -> int:
+    return _put_clipboard(owner_hwnd, CF_UNICODETEXT, (text + "\0").encode("utf-16-le"))
+
+
+class _DROPFILES(ctypes.Structure):
+    _fields_ = [
+        ("pFiles", wintypes.DWORD),
+        ("pt_x", wintypes.LONG),
+        ("pt_y", wintypes.LONG),
+        ("fNC", wintypes.BOOL),
+        ("fWide", wintypes.BOOL),
+    ]
+
+
+def set_clipboard_files(paths, owner_hwnd=0):
+    if not 1 <= len(paths) <= 4 or any(not p or "\0" in p or not Path(p).is_absolute() for p in paths):
+        return 0
+    header = _DROPFILES()
+    header.pFiles = ctypes.sizeof(header)
+    header.fWide = True
+    payload = bytes(header) + ("\0".join(paths) + "\0\0").encode("utf-16-le")
+    return _put_clipboard(owner_hwnd, CF_HDROP, payload)
+
+
+@dataclass(frozen=True)
+class PasteResult:
+    status: str
+    message: str
+    image_requested: bool = False
+    draft_written: bool = False
+
+
+@_single_input(PasteResult("failed", "其他输入操作正在进行"))
+def focus_and_paste_files_into_gemini(batch, gemini_hwnd, *, owner_hwnd, pid, chat,
+                                      connector, cancel, follow_text=""):
+    from .auto_mention import WindowsUIAProbe
+
+    hwnd = gemini_hwnd
+    probe = WindowsUIAProbe()
+    requested = False
+    failed = PasteResult("failed", "窗口、对话或输入框已失焦，已中止")
+    partial = PasteResult("partial", "已请求粘贴，请检查附件。续跑草稿未写入", True)
+
+    def same_window():
+        return not cancel.is_set() and pid and gemini_pid(hwnd) == pid
+
+    def editor_ready():
+        if not same_window() or not target_is_foreground(hwnd):
+            return False
+        snap = probe.probe(hwnd, connector)
+        return (snap.available and snap.editor_found and snap.editor_focused
+                and snap.chat_key == chat and same_window() and target_is_foreground(hwnd))
+
+    try:
+        batch.verify()
+        if cancel.is_set():
+            return failed
+        if not hwnd or not chat:
+            if not set_clipboard_files(batch.paths, owner_hwnd):
+                return PasteResult("failed", "图片复制失败")
+            return PasteResult("partial", "无法核对对话，已复制图片。请手动粘贴并确认")
+        if not same_window() or not probe.init_thread():
+            return failed
+        first = probe.probe(hwnd, connector)
+        if not first.available or not first.editor_found or first.chat_key != chat or not same_window():
+            return failed
+        h = wintypes.HWND(hwnd)
+        if user32.IsIconic(h):
+            user32.ShowWindow(h, SW_RESTORE)
+        if not target_is_foreground(hwnd):
+            user32.SetForegroundWindow(h)
+            cancel.wait(.08)
+        if _wait_modifiers_released() is False or not same_window() or not target_is_foreground(hwnd):
+            return failed
+        if not _send_key_chord([VK_SHIFT, VK_ESCAPE]):
+            return failed
+        if cancel.wait(.08) or not editor_ready():
+            return failed
+        batch.verify()
+        if not same_window():
+            return failed
+        seq = set_clipboard_files(batch.paths, owner_hwnd)
+        if not seq or not editor_ready():
+            return failed
+        if seq != _sequence() or cancel.is_set():
+            return PasteResult("failed", "剪贴板变更或操作取消，未粘贴")
+        requested = _send_ctrl_v()
+        if not requested:
+            return failed
+        if follow_text:
+            if not editor_ready() or _sequence() != seq or cancel.is_set():
+                return partial
+            if not _send_unicode_text(follow_text):
+                return partial
+        return PasteResult("paste_requested", f"已请求粘贴 {len(batch.paths)} 张图片，请核对附件并手动确认",
+                           True, bool(follow_text))
+    except Exception:
+        return partial if requested else PasteResult("failed", "无法核验图片或窗口，未继续输入")
+    finally:
+        probe.close_thread()
 
 
 def apply_round_region(hwnd: int, width: int, height: int, radius: int = 20) -> None:
@@ -609,18 +760,19 @@ VK_ESCAPE = 0x1B
 VK_O = 0x4F
 
 
-def _wait_modifiers_released(timeout_sec: float = 0.25) -> None:
+def _wait_modifiers_released(timeout_sec: float = 0.25) -> bool:
     """若由全局快捷键 Alt+Shift+G 触发，等待修饰键抬起再发送组合键防止串键。"""
     if not IS_WINDOWS:
-        return
+        return False
     deadline = time.time() + timeout_sec
     while time.time() < deadline:
         alt_down = bool(user32.GetAsyncKeyState(VK_MENU) & 0x8000)
         shift_down = bool(user32.GetAsyncKeyState(VK_SHIFT) & 0x8000)
         ctrl_down = bool(user32.GetAsyncKeyState(VK_CONTROL) & 0x8000)
         if not alt_down and not shift_down and not ctrl_down:
-            return
+            return True
         time.sleep(0.015)
+    return False
 
 
 def _send_key_chord(vks: list[int]) -> bool:
@@ -666,6 +818,11 @@ def _send_unicode_text(text: str) -> bool:
     return sent == idx
 
 
+def target_is_foreground(hwnd: int) -> bool:
+    return bool(hwnd and user32.IsWindow(wintypes.HWND(hwnd)) and get_foreground_hwnd() == hwnd)
+
+
+@_single_input((False, "其他输入操作正在进行"))
 def focus_and_paste_into_gemini(
     text: str,
     gemini_hwnd: int = 0,
@@ -673,6 +830,8 @@ def focus_and_paste_into_gemini(
     paste: bool = True,
     new_chat: bool = False,
     use_clipboard: bool = True,
+    before_focus=None,
+    owner_hwnd: int = 0,
 ) -> tuple[bool, str]:
     """将文本送入 Gemini 输入框（绝不自动按回车）。
 
@@ -681,7 +840,8 @@ def focus_and_paste_into_gemini(
     - use_clipboard=True（用于长提示词/记忆注入）：写入剪贴板并 Shift+Esc + Ctrl+V 贴入。
     """
     if use_clipboard:
-        if not set_clipboard_text(text):
+        seq = set_clipboard_text(text, owner_hwnd)
+        if not seq:
             return False, "写入系统剪贴板失败"
         if not paste or not IS_WINDOWS:
             return True, "已复制到剪贴板"
@@ -697,7 +857,7 @@ def focus_and_paste_into_gemini(
         hwnd = st.hwnd if st.found else 0
     if not hwnd:
         if use_clipboard:
-            return True, "已复制到剪贴板（未检测到 Gemini 桌面端窗口）"
+            return False, "已复制到剪贴板（未检测到 Gemini 桌面端窗口）"
         return False, "未检测到 Gemini 桌面端窗口（未改动剪贴板）"
 
     try:
@@ -709,24 +869,34 @@ def focus_and_paste_into_gemini(
             time.sleep(0.08)
         else:
             time.sleep(0.03)
-        _wait_modifiers_released()
+        if _wait_modifiers_released() is False:
+            return False, "请松开修饰键"
         if new_chat:
             # 官方快捷键 Ctrl+Shift+O：新开对话
-            _send_key_chord([VK_CONTROL, VK_SHIFT, VK_O])
+            if not target_is_foreground(hwnd) or not _send_key_chord([VK_CONTROL, VK_SHIFT, VK_O]):
+                return False, "未能在目标窗口新建对话"
             time.sleep(0.45)
+        if before_focus and target_is_foreground(hwnd):
+            if not before_focus():
+                return False, "未确认新对话或已失焦，草稿保留在剪贴板"
         # 官方快捷键 Shift+Esc：零点击直接聚焦 Gemini 输入框（Go to prompt box）
-        _send_key_chord([VK_SHIFT, VK_ESCAPE])
+        if not target_is_foreground(hwnd) or not _send_key_chord([VK_SHIFT, VK_ESCAPE]):
+            return False, "目标窗口已失焦，未填入"
         time.sleep(0.07)
+        if not target_is_foreground(hwnd):
+            return False, "目标窗口已失焦，未填入"
         if not use_clipboard:
             if _send_unicode_text(text):
                 return True, "已新开对话并写入 Gemini（未改动剪贴板）" if new_chat else "已自动写入输入框（未改动剪贴板）"
             return False, "写入 Gemini 输入框失败（未改动剪贴板）"
+        if seq != _sequence():
+            return False, "剪贴板已改变，已中止"
         if _send_ctrl_v():
             return True, "已新开对话并贴入 Gemini" if new_chat else "已自动聚焦输入框并贴入 Gemini"
-        return True, "已复制到剪贴板，请直接按 Ctrl+V"
+        return False, "已复制到剪贴板，请手动粘贴"
     except Exception:
         if use_clipboard:
-            return True, "已复制到剪贴板，请直接按 Ctrl+V"
+            return False, "已复制到剪贴板，请手动粘贴"
         return False, "写入 Gemini 输入框失败（未改动剪贴板）"
 
 
